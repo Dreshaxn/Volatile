@@ -7,8 +7,10 @@ mod support;
 use support::{Repository, SHOP};
 use volatile_engine::error::Cancellation;
 use volatile_engine::graph::{Direction, find_path, neighbors, trace};
-use volatile_engine::plan::{PlanOptions, plan};
+use volatile_engine::plan::{PlanOptions, plan, symbol_facts};
+use volatile_engine::practice::inspect;
 use volatile_engine::selection::{SelectionInput, SelectionIssue, SelectionMatch, resolve};
+use volatile_engine::slice::{SliceRequest, slice};
 use volatile_engine::text::{Position, TextRange};
 use volatile_engine::workspace::Workspace;
 
@@ -181,6 +183,94 @@ fn plans_dependencies_before_their_users() {
         assert!(references.contains(&expected), "{references:?}");
     }
     assert!(!result.truncated && result.cycles.is_empty());
+}
+
+#[test]
+fn plans_what_a_package_passes_on_from_its_modules() {
+    const CORE: &str = "def total(items):\n    result = 0\n    for item in items:\n        result += item\n    return result\n";
+    let repository = Repository::new(&[
+        (
+            "pkg/__init__.py",
+            "from .api import *\nfrom .orders import Order\n",
+        ),
+        ("pkg/api.py", "from .core import total\n"),
+        ("pkg/core.py", CORE),
+        (
+            "pkg/orders.py",
+            "class Order:\n    @classmethod\n    def empty(cls):\n        return cls.of([])\n\n    @classmethod\n    def of(cls, items):\n        order = cls()\n        if items:\n            order.items = items\n        return order\n",
+        ),
+        (
+            "app.py",
+            "from pkg import Order, total\n\n\ndef report(items):\n    return Order.empty(), total(items)\n",
+        ),
+    ]);
+    let mut workspace = repository.open();
+    let cancellation = Cancellation::default();
+    let summary = |workspace: &Workspace| {
+        let roots = ["app.py:report".to_owned()];
+        let result = plan(workspace, &roots, &PlanOptions::default(), &cancellation).unwrap();
+        let slice = slice(
+            workspace,
+            &SliceRequest {
+                targets: &roots,
+                tests: &[],
+            },
+            &cancellation,
+        )
+        .unwrap();
+        let external = result
+            .external_modules
+            .into_iter()
+            .map(|module| module.name);
+        (
+            result
+                .tasks
+                .into_iter()
+                .map(|task| task.symbol.id)
+                .collect::<Vec<_>>(),
+            external.collect::<Vec<_>>(),
+            slice.external_modules,
+        )
+    };
+    let none = Vec::<String>::new();
+    let expected = (
+        [
+            "pkg/core.py:total",
+            "pkg/orders.py:Order.of",
+            "app.py:report",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        none.clone(),
+        none.clone(),
+    );
+    assert_eq!(summary(&workspace), expected);
+
+    // The edited file is two imports away from the one that uses it.
+    let core = std::path::Path::new("pkg/core.py");
+    workspace
+        .set_overlay(core, CORE.replace("total", "add"))
+        .unwrap();
+    assert_eq!(summary(&workspace).0, expected.0[1..]);
+    workspace.set_overlay(core, CORE.to_owned()).unwrap();
+    assert_eq!(summary(&workspace), expected);
+}
+
+#[test]
+fn recognizes_recursion_through_any_receiver() {
+    let source = "class Tree:\n    def depth(this):\n        return this.depth()\n\n    @classmethod\n    def build(cls):\n        return cls.build()\n\n    @staticmethod\n    def parse(self):\n        return self.parse()\n\ndef visit(node):\n    return node.visit()\n";
+    let repository = Repository::new(&[("tree.py", source)]);
+    let workspace = repository.open();
+    // A session has only the text of its files, so both ways have to agree.
+    let is_recursive = ["Tree.depth", "Tree.build", "Tree.parse", "visit"].map(|name| {
+        let symbol = workspace.symbol(&format!("tree.py:{name}")).unwrap();
+        let indexed = symbol_facts(&workspace, symbol).unwrap().unwrap();
+        let practice = inspect(source, source, name).unwrap();
+        assert_eq!(practice.expected, indexed);
+        assert_eq!(practice.actual, Some(indexed.clone()));
+        indexed.is_recursive
+    });
+    assert_eq!(is_recursive, [true, true, false, false]);
 }
 
 #[test]

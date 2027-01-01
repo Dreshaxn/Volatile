@@ -4,16 +4,14 @@
  *--------------------------------------------------------------------------------------------*/
 //! Bounded questions about how symbols relate, for exploration and for planning.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use analysis::{DependencyEdge, Symbol, SymbolId, SymbolOwnership};
 use serde::{Deserialize, Serialize};
-use tree_sitter::Node;
 
 use crate::error::{Cancellation, EngineResult};
 use crate::rank::{EdgeKind, RankEdge, RankLimits, RankNode, Ranking, rank};
-use crate::slice::is_builtin;
-use crate::syntax::parse;
+use crate::syntax::{call_end, conditions, is_builtin, parse};
 use crate::text::TextRange;
 use crate::workspace::{WireSymbol, Workspace, edge_kind, ownership_name, wire_id, wire_path};
 
@@ -354,7 +352,11 @@ impl Tracer<'_> {
                     .transpose()?,
                 path: wire_path(path),
                 range: self.workspace.wire_range(path, &reference.byte_range)?,
-                conditions: conditions(&self.trees[path], &reference.byte_range, symbol),
+                conditions: conditions(
+                    &self.trees[path],
+                    &reference.byte_range,
+                    &symbol.byte_range,
+                ),
                 is_cycle,
                 is_repeated,
             });
@@ -372,63 +374,6 @@ impl Tracer<'_> {
         self.active.pop();
         Ok(())
     }
-}
-
-fn call_end(tree: &tree_sitter::Tree, callee: &std::ops::Range<usize>) -> Option<usize> {
-    let mut node = tree
-        .root_node()
-        .named_descendant_for_byte_range(callee.start, callee.end)?;
-    while node.kind() != "call" {
-        node = node.parent()?;
-    }
-    Some(node.end_byte())
-}
-
-fn conditions(
-    tree: &tree_sitter::Tree,
-    range: &std::ops::Range<usize>,
-    symbol: &Symbol,
-) -> Vec<&'static str> {
-    let mut conditions = BTreeSet::new();
-    let mut node: Option<Node<'_>> = tree
-        .root_node()
-        .named_descendant_for_byte_range(range.start, range.end);
-    while let Some(current) = node {
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        if current.byte_range() == symbol.byte_range {
-            break;
-        }
-        let in_field = |field: &str| parent.child_by_field_name(field) == Some(current);
-        let condition = match parent.kind() {
-            // The condition itself always runs; only the branches depend on it.
-            "if_statement" | "elif_clause" if !in_field("condition") => Some("branch"),
-            "conditional_expression" | "case_clause" | "else_clause" => Some("branch"),
-            "boolean_operator" if in_field("right") => Some("branch"),
-            "for_statement" | "for_in_clause" if !in_field("right") => Some("loop"),
-            "while_statement" => Some("loop"),
-            "list_comprehension"
-            | "set_comprehension"
-            | "dictionary_comprehension"
-            | "generator_expression"
-                if in_field("body") =>
-            {
-                Some("loop")
-            }
-            "except_clause" | "except_group_clause" => Some("error"),
-            "lambda" | "function_definition" if parent.byte_range() != symbol.byte_range => {
-                let is_own_body = parent
-                    .parent()
-                    .is_some_and(|outer| outer.byte_range() == symbol.byte_range);
-                (!is_own_body).then_some("deferred")
-            }
-            _ => None,
-        };
-        conditions.extend(condition);
-        node = Some(parent);
-    }
-    conditions.into_iter().collect()
 }
 
 /// The shortest chain of dependencies from one symbol to another.

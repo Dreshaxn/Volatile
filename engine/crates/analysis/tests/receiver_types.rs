@@ -138,3 +138,152 @@ fn an_imported_class_is_not_mistaken_for_its_module() {
         .collect::<Vec<_>>();
     assert_eq!(targets, ["Store", "Store.load"]);
 }
+
+#[test]
+fn resolves_receivers_by_their_position_and_not_by_their_name() {
+    let source = format!(
+        "{REPOSITORY}
+class Wide:
+    def extra(self): pass
+
+class Service:
+    shared: Repository
+    def run(self): return self.step()
+    def renamed(this): return this.step()
+    def typed(self: 'Service', *args): return self.step()
+    @classmethod
+    def make(cls): return cls.build()
+    @classmethod
+    def store(cls): return cls.shared.save(1)
+    @classmethod
+    def build(klass, /): return klass.make()
+    def widened(self: Wide): return self.extra()
+    @staticmethod
+    def static(self, cls):
+        self.step()
+        cls.step()
+    def packed(*args): return args.step()
+    def second(self, cls): return cls.step()
+    def step(self): pass
+
+def outside(self, cls):
+    self.step()
+    cls.step()
+def annotated(self: Service): return self.step()
+"
+    );
+    for (symbol, expected) in [
+        ("Service.run", vec!["Service.step"]),
+        ("Service.renamed", vec!["Service.step"]),
+        ("Service.typed", vec!["Service.step"]),
+        ("Service.make", vec!["Service.build"]),
+        ("Service.store", vec!["Repository.save"]),
+        ("Service.build", vec!["Service.make"]),
+        ("Service.widened", vec!["Wide", "Wide.extra"]),
+        ("Service.static", vec![]),
+        ("Service.packed", vec![]),
+        ("Service.second", vec![]),
+        ("outside", vec![]),
+        ("annotated", vec!["Service", "Service.step"]),
+    ] {
+        assert_eq!(targets(&source, symbol), expected, "{symbol}");
+    }
+}
+
+#[test]
+fn static_methods_have_no_receiver() {
+    // Python passes no object to these, so `self` and `cls` are ordinary parameters.
+    for decorators in [
+        "@staticmethod",
+        "@staticmethod  # comment",
+        "@log\n    @staticmethod",
+        "@staticmethod\n    @log",
+        "@builtins.staticmethod",
+        "@abstractstaticmethod",
+        "@abc.abstractstaticmethod",
+    ] {
+        for first in ["self", "cls", "this"] {
+            let source = format!(
+                "
+def log(function): return function
+
+class Service:
+    def step(self): pass
+    {decorators}
+    def run({first}, other):
+        {first}.step()
+        {first}.part = Service()
+    def read(self): self.part.step()
+"
+            );
+            let found = targets(&source, "Service.run");
+            assert!(
+                !found.contains(&"Service.step".to_owned()),
+                "{decorators} {first}"
+            );
+            assert!(
+                targets(&source, "Service.read").is_empty(),
+                "{decorators} {first}"
+            );
+        }
+    }
+    // Other decorators change nothing.
+    let source = "
+def log(function): return function
+
+class Service:
+    def step(self): pass
+    @log
+    def run(self): self.step()
+    @log
+    @classmethod
+    def make(cls): cls.step()
+";
+    assert!(targets(source, "Service.run").contains(&"Service.step".to_owned()));
+    assert!(targets(source, "Service.make").contains(&"Service.step".to_owned()));
+}
+
+#[test]
+fn knows_the_instance_that_a_constructor_creates() {
+    let source = "
+class Date:
+    def __new__(cls, state=None):
+        if state:
+            self = object.__new__(cls)
+            self.restore(state)
+            return self
+        created = super().__new__(cls)
+        created.reset()
+        return created
+    @classmethod
+    def other(cls, kind):
+        self = kind.__new__(kind)
+        self.reset()
+    def restore(self, state): pass
+    def reset(self): pass
+";
+    assert_eq!(
+        targets(source, "Date.__new__"),
+        ["Date.reset", "Date.restore"]
+    );
+    assert!(targets(source, "Date.other").is_empty());
+}
+
+#[test]
+fn learns_attribute_types_only_from_receivers() {
+    let source = format!(
+        "{REPOSITORY}
+class Registry:
+    @classmethod
+    def connect(cls): cls.repo = Repository()
+    def run(self): return self.repo.save(1)
+
+class Unrelated:
+    @staticmethod
+    def connect(other): other.repo = Repository()
+    def run(self): return self.repo.save(1)
+"
+    );
+    assert_eq!(targets(&source, "Registry.run"), ["Repository.save"]);
+    assert!(targets(&source, "Unrelated.run").is_empty());
+}

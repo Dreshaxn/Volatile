@@ -97,7 +97,8 @@ pub struct Facts {
 /// Expressions longer than this say more about the solution than about the step.
 const MAX_DETAIL: usize = 60;
 
-pub fn facts(node: Node<'_>, source: &str) -> Option<Facts> {
+/// `receiver` is the name through which a method reaches its own object or class.
+pub fn facts(node: Node<'_>, source: &str, receiver: Option<&str>) -> Option<Facts> {
     let inner = definition(node)?;
     let is_class = inner.kind() == "class_definition";
     let name = text(inner.child_by_field_name("name")?, source).to_owned();
@@ -111,6 +112,7 @@ pub fn facts(node: Node<'_>, source: &str) -> Option<Facts> {
     let mut collector = Collector {
         source,
         name: &name,
+        receiver,
         concepts: BTreeSet::new(),
         raises: Vec::new(),
         calls: Vec::new(),
@@ -270,6 +272,7 @@ fn is_placeholder(statement: Node<'_>, source: &str) -> bool {
 struct Collector<'source> {
     source: &'source str,
     name: &'source str,
+    receiver: Option<&'source str>,
     concepts: BTreeSet<&'static str>,
     raises: Vec<String>,
     calls: Vec<String>,
@@ -577,7 +580,8 @@ impl Collector<'_> {
         .unwrap_or_default();
         if let Some(path) = dotted(callee, self.source) {
             let calls_itself = path == [self.name]
-                || (path.len() == 2 && matches!(path[0].as_str(), "self" | "cls"))
+                || path.len() == 2
+                    && self.receiver == Some(path[0].as_str())
                     && path[1] == self.name;
             self.is_recursive |= calls_itself;
             let path = path.join(".");
@@ -664,7 +668,7 @@ mod tests {
 
     fn facts_of(source: &str) -> Facts {
         let tree = parse(source).unwrap();
-        facts(tree.root_node().named_child(0).unwrap(), source).unwrap()
+        facts(tree.root_node().named_child(0).unwrap(), source, None).unwrap()
     }
 
     #[test]

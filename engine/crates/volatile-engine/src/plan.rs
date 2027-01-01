@@ -15,7 +15,7 @@ use crate::error::{Cancellation, EngineError, EngineResult, ErrorCode};
 use crate::graph::{OpenReference, open_references, rank_dependencies, strongest};
 use crate::outline::{Facts, facts};
 use crate::rank::{EdgeKind, RankLimits};
-use crate::syntax::{definition_at, parse};
+use crate::syntax::read_definition;
 use crate::workspace::{WireSymbol, Workspace, ownership_name, wire_id};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -321,27 +321,10 @@ fn is_worth_rebuilding(facts: &Facts) -> bool {
 }
 
 pub fn symbol_facts(workspace: &Workspace, symbol: &Symbol) -> EngineResult<Option<Facts>> {
-    // Parsing only the definition keeps this independent of the size of the file.
-    let source = workspace.symbol_text(symbol);
-    let indent = {
-        let file = &workspace.source(&symbol.relative_path)?.text;
-        let start = file[..symbol.byte_range.start]
-            .rfind('\n')
-            .map_or(0, |line| line + 1);
-        &file[start..symbol.byte_range.start]
-    };
-    if indent.is_empty() {
-        let tree = parse(source)?;
-        return Ok(definition_at(&tree, 0, source.len()).and_then(|node| facts(node, source)));
-    }
-    if !indent.trim().is_empty() {
-        return Ok(None);
-    }
-    // A nested definition becomes valid on its own below a block with the same indentation.
-    let wrapped = format!("if True:\n{indent}{source}");
-    let start = wrapped.len() - source.len();
-    let tree = parse(&wrapped)?;
-    Ok(definition_at(&tree, start, wrapped.len()).and_then(|node| facts(node, &wrapped)))
+    let source = workspace.source(&symbol.relative_path)?;
+    read_definition(&source.text, &symbol.byte_range, |node, text| {
+        facts(node, text, symbol.receiver.as_deref())
+    })
 }
 
 struct TaskOrder {

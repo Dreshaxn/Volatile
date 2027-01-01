@@ -6,17 +6,17 @@
 //! A resolved project that stays resolved while files change.
 //!
 //! A `SymbolId` holds no source location, so editing a body never invalidates another file. Only a
-//! change to the set of symbols a module defines, or to the module itself, reaches the files that
-//! import it. That keeps an ordinary edit proportional to one file instead of the whole project.
+//! change to the symbols a module defines, to the imports through which it passes on names, or to
+//! the module itself reaches the files that read it. Those are the files that import it, and those
+//! that got a name through it from another module. That keeps an ordinary edit proportional to one
+//! file instead of the whole project.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use crate::model::{
-    AnalysisDiagnostic, DependencyEdge, FileAnalysis, ImportBinding, ResolvedProject, SymbolId,
-};
-use crate::resolver::ProjectIndex;
+use crate::model::{AnalysisDiagnostic, FileAnalysis, ImportBinding, ResolvedProject, SymbolId};
+use crate::resolver::{FileResolution, ProjectIndex, module_imports};
 
 /// Below this many files, starting threads costs more than it saves.
 const PARALLEL_THRESHOLD: usize = 64;
@@ -32,9 +32,10 @@ pub struct IncrementalProject {
     project: ResolvedProject,
     index: ProjectIndex,
     diagnostics: BTreeMap<PathBuf, Vec<AnalysisDiagnostic>>,
-    /// Modules that each file imports, and the reverse map that finds who to resolve again.
-    imported_modules: HashMap<PathBuf, BTreeSet<String>>,
-    importers: HashMap<String, BTreeSet<PathBuf>>,
+    /// Modules that resolving each file looked at, and the reverse map that finds who to resolve
+    /// again.
+    modules_read: HashMap<PathBuf, BTreeSet<String>>,
+    readers: HashMap<String, BTreeSet<PathBuf>>,
 }
 
 impl IncrementalProject {
@@ -47,8 +48,8 @@ impl IncrementalProject {
             },
             index: ProjectIndex::new(source_roots),
             diagnostics: BTreeMap::new(),
-            imported_modules: HashMap::new(),
-            importers: HashMap::new(),
+            modules_read: HashMap::new(),
+            readers: HashMap::new(),
         }
     }
 
@@ -91,7 +92,7 @@ impl IncrementalProject {
             .collect::<BTreeSet<_>>();
         let changed_files = changed.len() + removed.len();
 
-        // Modules whose importers may now resolve differently.
+        // Modules whose readers may now resolve differently.
         let mut affected_modules = BTreeSet::<String>::new();
         let mut stale = BTreeSet::<PathBuf>::new();
         for path in &removed {
@@ -112,27 +113,9 @@ impl IncrementalProject {
             self.project.files.insert(path.clone(), file);
             stale.insert(path);
         }
-        // Relative imports need the module name of their own file, so record them after indexing.
-        for path in &stale {
-            let Some(file) = self.project.files.get(path) else {
-                continue;
-            };
-            let modules = self
-                .index
-                .modules_read_by(file)
-                .into_iter()
-                .collect::<BTreeSet<_>>();
-            for module in &modules {
-                self.importers
-                    .entry(module.clone())
-                    .or_default()
-                    .insert(path.clone());
-            }
-            self.imported_modules.insert(path.clone(), modules);
-        }
         for module in &affected_modules {
-            if let Some(importers) = self.importers.get(module) {
-                stale.extend(importers.iter().cloned());
+            if let Some(readers) = self.readers.get(module) {
+                stale.extend(readers.iter().cloned());
             }
         }
 
@@ -154,14 +137,24 @@ impl IncrementalProject {
             .retain(|edge| !stale.contains(&edge.source.relative_path));
         for path in &stale {
             self.diagnostics.remove(path);
+            self.forget_modules_read(path);
         }
-        for (file, edges, diagnostics) in self.resolve_files(files) {
-            self.project.dependencies.extend(edges);
-            if !diagnostics.is_empty() {
+        for (file, resolution) in self.resolve_files(files) {
+            let path = &file.relative_path;
+            self.project.dependencies.extend(resolution.edges);
+            if !resolution.diagnostics.is_empty() {
                 self.diagnostics
-                    .insert(file.relative_path.clone(), diagnostics);
+                    .insert(path.clone(), resolution.diagnostics);
             }
-            self.project.files.insert(file.relative_path.clone(), file);
+            for module in &resolution.modules_read {
+                self.readers
+                    .entry(module.clone())
+                    .or_default()
+                    .insert(path.clone());
+            }
+            self.modules_read
+                .insert(path.clone(), resolution.modules_read);
+            self.project.files.insert(path.clone(), file);
         }
         self.project.dependencies.sort_by(|left, right| {
             (&left.source, &left.target).cmp(&(&right.source, &right.target))
@@ -177,21 +170,24 @@ impl IncrementalProject {
     fn remove_file(&mut self, path: &Path) -> Option<FileAnalysis> {
         let file = self.project.files.remove(path)?;
         self.index.remove_file(&file);
-        for module in self.imported_modules.remove(path).unwrap_or_default() {
-            if let Some(importers) = self.importers.get_mut(&module) {
-                importers.remove(path);
-                if importers.is_empty() {
-                    self.importers.remove(&module);
-                }
-            }
-        }
         Some(file)
     }
 
-    fn resolve_files(&self, mut files: Vec<FileAnalysis>) -> Vec<ResolvedFile> {
+    fn forget_modules_read(&mut self, path: &Path) {
+        for module in self.modules_read.remove(path).unwrap_or_default() {
+            if let Some(readers) = self.readers.get_mut(&module) {
+                readers.remove(path);
+                if readers.is_empty() {
+                    self.readers.remove(&module);
+                }
+            }
+        }
+    }
+
+    fn resolve_files(&self, mut files: Vec<FileAnalysis>) -> Vec<(FileAnalysis, FileResolution)> {
         let resolve = |mut file: FileAnalysis| {
-            let (edges, diagnostics) = self.index.resolve_file(&mut file);
-            (file, edges, diagnostics)
+            let resolution = self.index.resolve_file(&mut file);
+            (file, resolution)
         };
         let workers = thread::available_parallelism().map_or(1, |count| count.get().min(8));
         if files.len() < PARALLEL_THRESHOLD || workers == 1 {
@@ -217,9 +213,15 @@ impl IncrementalProject {
     }
 }
 
-type ResolvedFile = (FileAnalysis, Vec<DependencyEdge>, Vec<AnalysisDiagnostic>);
-
-/// The part of a file that other files can resolve to.
-fn surface(file: &FileAnalysis) -> BTreeSet<&SymbolId> {
-    file.symbols.iter().map(|symbol| &symbol.id).collect()
+/// The part of a file that other files can resolve to, or through.
+fn surface(file: &FileAnalysis) -> (BTreeSet<&SymbolId>, Vec<ImportBinding>) {
+    // Where an import is written does not matter, only what it binds and in which order.
+    let imports = module_imports(file).map(|binding| ImportBinding {
+        byte_range: 0..0,
+        ..binding.clone()
+    });
+    (
+        file.symbols.iter().map(|symbol| &symbol.id).collect(),
+        imports.collect(),
+    )
 }

@@ -2,7 +2,7 @@ use std::error::Error;
 use std::fmt;
 use std::path::{Component, PathBuf};
 
-use crate::{FileAnalysis, Symbol};
+use crate::{FileAnalysis, Symbol, is_source_file};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceReference {
@@ -23,10 +23,7 @@ impl SourceReference {
         let relative_path = PathBuf::from(path);
         let path_is_valid = !relative_path.as_os_str().is_empty()
             && !relative_path.is_absolute()
-            && relative_path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                == Some("py")
+            && is_source_file(&relative_path)
             && relative_path
                 .components()
                 .all(|component| matches!(component, Component::Normal(_) | Component::CurDir));

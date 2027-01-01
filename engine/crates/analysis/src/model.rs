@@ -94,6 +94,8 @@ pub struct Symbol {
     pub line_range: Range<usize>,
     pub parent: Option<SymbolId>,
     pub parameters: Vec<String>,
+    /// The parameter through which a method reaches its own object or class.
+    pub receiver: Option<String>,
     pub references: Vec<SymbolReference>,
     pub decorators: Vec<DecoratorInfo>,
     pub routes: Vec<RouteInfo>,
@@ -107,6 +109,10 @@ pub struct ImportBinding {
     pub imported_name: Option<String>,
     pub relative_level: usize,
     pub is_wildcard: bool,
+    /// Bound while the module loads, so that other modules can import the name from this one.
+    pub is_module_level: bool,
+    /// Written in a branch, like the imports of a fallback in `try` and `except`.
+    pub is_conditional: bool,
     pub byte_range: Range<usize>,
 }
 

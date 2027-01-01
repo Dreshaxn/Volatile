@@ -89,6 +89,112 @@ fn edits_resolve_only_what_they_can_affect() {
     assert_eq!(restore.resolved_files, 2);
 }
 
+/// `main` gets its names from `pkg`, which gets them from `middle`, which gets them from `core`.
+const REEXPORTS: &[(&str, &str)] = &[
+    (
+        "pkg/__init__.py",
+        "from .middle import save, load\nfrom .extra import *\n",
+    ),
+    ("pkg/middle.py", "from .core import *\n"),
+    ("pkg/core.py", "def save(): pass\ndef load(): pass\n"),
+    ("pkg/extra.py", ""),
+    (
+        "main.py",
+        "from pkg import save\ndef run(): return save()\n",
+    ),
+    ("other.py", "import pkg\ndef run(): return pkg.load()\n"),
+    ("unrelated.py", "def noop(): pass\n"),
+];
+
+#[test]
+fn changes_reach_everyone_who_got_a_name_through_other_modules() {
+    let mut harness = Harness::new(REEXPORTS);
+    let targets = |harness: &Harness| {
+        harness
+            .project
+            .project()
+            .dependencies
+            .iter()
+            .map(|edge| {
+                format!(
+                    "{} -> {}:{}",
+                    edge.source.relative_path.display(),
+                    edge.target.relative_path.display(),
+                    edge.target.qualified_name
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let complete = [
+        "main.py -> pkg/core.py:save",
+        "other.py -> pkg/core.py:load",
+    ];
+    assert_eq!(targets(&harness), complete);
+
+    // A body edit still reaches nobody, however many modules pass the name on.
+    let body = harness.write(&[("pkg/core.py", "def save(): return 1\ndef load(): pass\n")]);
+    assert_eq!(body.resolved_files, 1);
+
+    // The definition disappears: `core`, its importer, and both files at the end of the chain.
+    // `pkg/__init__.py` has no references of its own, so nothing in it can change.
+    let removed = harness.write(&[("pkg/core.py", "def load(): pass\n")]);
+    assert_eq!(removed.resolved_files, 4);
+    assert_eq!(targets(&harness), complete[1..]);
+
+    // Another module starts to define it, which is found through the wildcard import.
+    harness.write(&[("pkg/middle.py", "from .core import *\ndef save(): pass\n")]);
+    assert_eq!(
+        targets(&harness),
+        ["main.py -> pkg/middle.py:save", complete[1]]
+    );
+    harness.write(&[REEXPORTS[1], REEXPORTS[2]]);
+    assert_eq!(targets(&harness), complete);
+
+    // Only an import changes, and no definition.
+    let import = harness.write(&[("pkg/middle.py", "from .core import save\n")]);
+    assert_eq!(targets(&harness), complete[..1]);
+    assert_eq!(import.resolved_files, 4);
+    harness.write(&[("pkg/middle.py", "import os\nfrom .core import *\n")]);
+    assert_eq!(targets(&harness), complete);
+
+    // The module in the middle goes away and comes back.
+    harness.remove("pkg/middle.py");
+    assert!(targets(&harness).is_empty());
+    harness.write(&[REEXPORTS[1]]);
+    assert_eq!(targets(&harness), complete);
+
+    // A later wildcard import starts to define the name and takes it over.
+    harness.write(&[(
+        "pkg/__init__.py",
+        "from .middle import *\nfrom .extra import *\n",
+    )]);
+    harness.write(&[("pkg/extra.py", "def save(): pass\n")]);
+    assert_eq!(
+        targets(&harness),
+        ["main.py -> pkg/extra.py:save", complete[1]]
+    );
+}
+
+#[test]
+fn circular_reexports_stay_correct_while_they_change() {
+    let mut harness = Harness::new(&[
+        ("a.py", "from b import *\n"),
+        ("b.py", "from a import *\n"),
+        ("main.py", "from a import find\ndef run(): return find()\n"),
+    ]);
+    let count = |harness: &Harness| harness.project.project().dependencies.len();
+    assert_eq!(count(&harness), 0);
+    harness.write(&[("b.py", "from a import *\ndef find(): pass\n")]);
+    assert_eq!(count(&harness), 1);
+    harness.write(&[
+        ("a.py", "from b import *\ndef find(): pass\n"),
+        ("b.py", "from a import *\n"),
+    ]);
+    assert_eq!(count(&harness), 1);
+    harness.remove("a.py");
+    assert_eq!(count(&harness), 0);
+}
+
 #[test]
 fn files_can_appear_and_disappear() {
     let mut harness = Harness::new(&[(

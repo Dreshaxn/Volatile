@@ -69,6 +69,45 @@ impl PythonParser {
     }
 }
 
+/// Whether a path names a file that can be analyzed, judging by its extension.
+pub fn is_source_file(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "py")
+}
+
+/// The name that a method uses for its own object or class: `self`, `cls`, or whatever else its
+/// first parameter is called. A static method has none.
+///
+/// `method` is a function in a class body, with or without its decorators.
+pub fn receiver<'source>(method: Node<'_>, source: &'source str) -> Option<&'source str> {
+    let mut cursor = method.walk();
+    let is_static = method.named_children(&mut cursor).any(|child| {
+        child.kind() == "decorator"
+            && child.named_child(0).is_some_and(|decorator| {
+                // Also `builtins.staticmethod` and the older `abc.abstractstaticmethod`.
+                let name = source[decorator.byte_range()].rsplit('.').next();
+                matches!(name, Some("staticmethod" | "abstractstaticmethod"))
+            })
+    });
+    if is_static {
+        return None;
+    }
+    let parameters = method
+        .child_by_field_name("definition")
+        .unwrap_or(method)
+        .child_by_field_name("parameters")?;
+    let mut cursor = parameters.walk();
+    let first = parameters
+        .named_children(&mut cursor)
+        .find(|child| child.kind() != "comment")?;
+    let name = match first.kind() {
+        "identifier" => first,
+        "typed_parameter" => first.named_child(0)?,
+        _ => first.child_by_field_name("name")?,
+    };
+    // `*args` can hold the object, but it does not name it.
+    (name.kind() == "identifier").then(|| &source[name.byte_range()])
+}
+
 fn validate_relative_path(path: &Path) -> Result<PathBuf, ParserError> {
     // Validates a relative Python file path and normalizes it by removing `.` components.
     // Rejects empty paths, absolute paths, non-Python files, and invalid path components.
@@ -76,7 +115,7 @@ fn validate_relative_path(path: &Path) -> Result<PathBuf, ParserError> {
         |component: Component<'_>| matches!(component, Component::Normal(_) | Component::CurDir);
     if path.as_os_str().is_empty()
         || path.is_absolute()
-        || path.extension().and_then(|extension| extension.to_str()) != Some("py")
+        || !is_source_file(path)
         || !path.components().all(is_valid_component)
     {
         return Err(ParserError::InvalidRelativePath(path.to_path_buf()));
@@ -321,6 +360,10 @@ impl<'source> Analyzer<'source> {
             .iter()
             .map(|parameter| parameter.name.clone())
             .collect::<Vec<_>>();
+        let receiver = (kind == SymbolKind::Method)
+            .then(|| receiver(full_definition, self.source))
+            .flatten()
+            .map(str::to_owned);
         let is_async = self.text(definition).trim_start().starts_with("async def ");
 
         let decorator_infos = decorators
@@ -337,6 +380,7 @@ impl<'source> Analyzer<'source> {
             line_range: line_range(full_definition),
             parent,
             parameters: parameters.clone(),
+            receiver,
             references: Vec::new(),
             decorators: decorator_infos,
             routes: Vec::new(),
@@ -390,6 +434,7 @@ impl<'source> Analyzer<'source> {
             line_range: line_range(full_definition),
             parent,
             parameters: Vec::new(),
+            receiver: None,
             references: Vec::new(),
             decorators: decorator_infos,
             routes: Vec::new(),
@@ -563,6 +608,8 @@ impl<'source> Analyzer<'source> {
     }
 
     fn import_bindings(&self, node: Node<'_>) -> Vec<ImportBinding> {
+        let is_module_level = self.symbol_stack.is_empty();
+        let is_conditional = is_in_branch(node);
         if node.kind() == "import_statement" {
             return self
                 .field_children(node, "name")
@@ -581,6 +628,8 @@ impl<'source> Analyzer<'source> {
                         imported_name: None,
                         relative_level: 0,
                         is_wildcard: false,
+                        is_module_level,
+                        is_conditional,
                         byte_range: range,
                     })
                 })
@@ -623,6 +672,8 @@ impl<'source> Analyzer<'source> {
                     imported_name: Some(imported_name),
                     relative_level,
                     is_wildcard: false,
+                    is_module_level,
+                    is_conditional,
                     byte_range: range,
                 })
             })
@@ -638,6 +689,8 @@ impl<'source> Analyzer<'source> {
                 imported_name: None,
                 relative_level,
                 is_wildcard: true,
+                is_module_level,
+                is_conditional,
                 byte_range: wildcard.byte_range(),
             });
         }
@@ -703,6 +756,10 @@ impl<'source> Analyzer<'source> {
                             .or_else(|| type_node.and_then(|node| self.type_path(node)))
                     })
                     .flatten();
+                let inferred_type = value
+                    .filter(|_| binding_names.len() == 1)
+                    .and_then(|value| self.created_instance(value))
+                    .or(inferred_type);
                 for local_name in binding_names {
                     self.binding_facts.push(BindingFact {
                         scope: scope.clone(),
@@ -723,6 +780,20 @@ impl<'source> Analyzer<'source> {
         if let Some(value) = value {
             self.visit_node(value, VisitContext::Value);
         }
+    }
+
+    /// The class of `instance` in `instance = object.__new__(cls)`, however `__new__` is reached.
+    fn created_instance(&self, value: Node<'_>) -> Option<Vec<String>> {
+        let method = self.current_symbol()?;
+        let receiver = method.receiver.as_deref()?;
+        let callee = value.child_by_field_name("function")?;
+        let called = callee.child_by_field_name("attribute")?;
+        let class = value.child_by_field_name("arguments")?.named_child(0)?;
+        if self.text(called) != "__new__" || self.text(class) != receiver {
+            return None;
+        }
+        let class = method.parent.as_ref()?;
+        Some(class.qualified_name.split('.').map(str::to_owned).collect())
     }
 
     /// Records `self.name = value` in a method and `name: Type` in a class body.
@@ -748,10 +819,7 @@ impl<'source> Analyzer<'source> {
             let Some(class) = symbol.parent.clone() else {
                 return;
             };
-            if symbol.kind != SymbolKind::Method
-                || path.len() != 2
-                || symbol.parameters.first() != Some(&path[0])
-            {
+            if path.len() != 2 || symbol.receiver.as_ref() != Some(&path[0]) {
                 return;
             }
             (class, path[1].clone())
@@ -1090,6 +1158,16 @@ impl<'source> Analyzer<'source> {
 
 fn line_range(node: Node<'_>) -> Range<usize> {
     node.start_position().row..node.end_position().row.saturating_add(1)
+}
+
+/// Whether a statement runs only in some cases, so that another branch can take its place.
+fn is_in_branch(statement: Node<'_>) -> bool {
+    std::iter::successors(statement.parent(), Node::parent).any(|parent| {
+        matches!(
+            parent.kind(),
+            "if_statement" | "try_statement" | "match_statement"
+        )
+    })
 }
 
 fn is_straight_line_assignment(node: Node<'_>) -> bool {

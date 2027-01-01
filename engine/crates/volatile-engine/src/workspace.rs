@@ -13,7 +13,7 @@ use std::thread;
 
 use analysis::{
     FileAnalysis, ImportBinding, IncrementalProject, OwnershipClassifier, PythonParser,
-    ReferenceUsage, ResolvedProject, Symbol, SymbolId, SymbolKind, SymbolOwnership,
+    ReferenceUsage, ResolvedProject, Symbol, SymbolId, SymbolKind, SymbolOwnership, is_source_file,
 };
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
@@ -256,7 +256,7 @@ impl Workspace {
                 .copied()
                 .filter(|path| {
                     !is_excluded(&self.root, &self.ownership, path)
-                        && (is_python(path) || self.root.join(path).is_dir())
+                        && (is_source_file(path) || self.root.join(path).is_dir())
                 })
                 .collect::<Vec<_>>();
             let below = self
@@ -505,10 +505,6 @@ fn is_package_named_like_output(root: &Path, directory: &Path) -> bool {
         && root.join(directory).join("__init__.py").is_file()
 }
 
-fn is_python(path: &Path) -> bool {
-    path.extension().and_then(|extension| extension.to_str()) == Some("py")
-}
-
 /// Limits a search to some files and folders.
 struct Within {
     paths: HashSet<PathBuf>,
@@ -569,7 +565,7 @@ fn discover(
             continue;
         };
         let path = entry.path();
-        if !entry.file_type().is_some_and(|kind| kind.is_file()) || !is_python(path) {
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) || !is_source_file(path) {
             continue;
         }
         let size = entry.metadata().map_or(0, |metadata| metadata.len());

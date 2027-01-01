@@ -2,7 +2,10 @@
  *  Copyright (c) Microsoft Corporation. All rights reserved.
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
-//! Small helpers for walking Tree-sitter's Python syntax trees.
+//! What the other modules need to know about Python: its syntax trees and its built-in names.
+
+use std::collections::BTreeSet;
+use std::ops::Range;
 
 use tree_sitter::{Node, Parser, Tree};
 
@@ -45,8 +48,32 @@ pub fn definition(node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
+/// Reads one definition of a file without parsing the rest, which keeps the cost independent of the
+/// size of the file. There is no answer when the definition cannot be parsed on its own.
+pub fn read_definition<T>(
+    file: &str,
+    range: &Range<usize>,
+    read: impl FnOnce(Node<'_>, &str) -> Option<T>,
+) -> EngineResult<Option<T>> {
+    let source = &file[range.clone()];
+    let line = file[..range.start].rfind('\n').map_or(0, |line| line + 1);
+    let indent = &file[line..range.start];
+    if indent.is_empty() {
+        let tree = parse(source)?;
+        return Ok(definition_at(&tree, 0, source.len()).and_then(|node| read(node, source)));
+    }
+    if !indent.trim().is_empty() {
+        return Ok(None);
+    }
+    // A nested definition becomes valid on its own below a block with the same indentation.
+    let wrapped = format!("if True:\n{indent}{source}");
+    let start = wrapped.len() - source.len();
+    let tree = parse(&wrapped)?;
+    Ok(definition_at(&tree, start, wrapped.len()).and_then(|node| read(node, &wrapped)))
+}
+
 /// The definition whose range, including decorators, is exactly `start..end`.
-pub fn definition_at(tree: &Tree, start: usize, end: usize) -> Option<Node<'_>> {
+fn definition_at(tree: &Tree, start: usize, end: usize) -> Option<Node<'_>> {
     let mut node = tree
         .root_node()
         .named_descendant_for_byte_range(start, end)?;
@@ -112,4 +139,251 @@ pub fn docstring_text(statement: Node<'_>, source: &str) -> String {
         .join("\n")
         .trim()
         .to_owned()
+}
+
+/// Where the call of a callee ends, which is when the call runs.
+pub fn call_end(tree: &Tree, callee: &Range<usize>) -> Option<usize> {
+    let mut node = tree
+        .root_node()
+        .named_descendant_for_byte_range(callee.start, callee.end)?;
+    while node.kind() != "call" {
+        node = node.parent()?;
+    }
+    Some(node.end_byte())
+}
+
+/// Constructs inside `function` that decide whether, or how often, the code at `range` runs.
+pub fn conditions(tree: &Tree, range: &Range<usize>, function: &Range<usize>) -> Vec<&'static str> {
+    let mut conditions = BTreeSet::new();
+    let mut node: Option<Node<'_>> = tree
+        .root_node()
+        .named_descendant_for_byte_range(range.start, range.end);
+    while let Some(current) = node {
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if current.byte_range() == *function {
+            break;
+        }
+        let in_field = |field: &str| parent.child_by_field_name(field) == Some(current);
+        let condition = match parent.kind() {
+            // The condition itself always runs; only the branches depend on it.
+            "if_statement" | "elif_clause" if !in_field("condition") => Some("branch"),
+            "conditional_expression" | "case_clause" | "else_clause" => Some("branch"),
+            "boolean_operator" if in_field("right") => Some("branch"),
+            "for_statement" | "for_in_clause" if !in_field("right") => Some("loop"),
+            "while_statement" => Some("loop"),
+            "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression"
+                if in_field("body") =>
+            {
+                Some("loop")
+            }
+            "except_clause" | "except_group_clause" => Some("error"),
+            "lambda" | "function_definition" if parent.byte_range() != *function => {
+                let is_own_body = parent
+                    .parent()
+                    .is_some_and(|outer| outer.byte_range() == *function);
+                (!is_own_body).then_some("deferred")
+            }
+            _ => None,
+        };
+        conditions.extend(condition);
+        node = Some(parent);
+    }
+    conditions.into_iter().collect()
+}
+
+/// Names that Python defines without an import.
+pub fn is_builtin(name: &str) -> bool {
+    const BUILTINS: &[&str] = &[
+        "ArithmeticError",
+        "AssertionError",
+        "AttributeError",
+        "BaseException",
+        "BaseExceptionGroup",
+        "BlockingIOError",
+        "BrokenPipeError",
+        "BufferError",
+        "BytesWarning",
+        "ChildProcessError",
+        "ConnectionAbortedError",
+        "ConnectionError",
+        "ConnectionRefusedError",
+        "ConnectionResetError",
+        "DeprecationWarning",
+        "EOFError",
+        "Ellipsis",
+        "EncodingWarning",
+        "EnvironmentError",
+        "Exception",
+        "ExceptionGroup",
+        "False",
+        "FileExistsError",
+        "FileNotFoundError",
+        "FloatingPointError",
+        "FutureWarning",
+        "GeneratorExit",
+        "IOError",
+        "ImportError",
+        "ImportWarning",
+        "IndentationError",
+        "IndexError",
+        "InterruptedError",
+        "IsADirectoryError",
+        "KeyError",
+        "KeyboardInterrupt",
+        "LookupError",
+        "MemoryError",
+        "ModuleNotFoundError",
+        "NameError",
+        "None",
+        "NotADirectoryError",
+        "NotImplemented",
+        "NotImplementedError",
+        "OSError",
+        "OverflowError",
+        "PendingDeprecationWarning",
+        "PermissionError",
+        "ProcessLookupError",
+        "RecursionError",
+        "ReferenceError",
+        "ResourceWarning",
+        "RuntimeError",
+        "RuntimeWarning",
+        "StopAsyncIteration",
+        "StopIteration",
+        "SyntaxError",
+        "SyntaxWarning",
+        "SystemError",
+        "SystemExit",
+        "TabError",
+        "TimeoutError",
+        "True",
+        "TypeError",
+        "UnboundLocalError",
+        "UnicodeDecodeError",
+        "UnicodeEncodeError",
+        "UnicodeError",
+        "UnicodeTranslateError",
+        "UnicodeWarning",
+        "UserWarning",
+        "ValueError",
+        "Warning",
+        "ZeroDivisionError",
+        "__annotations__",
+        "__builtins__",
+        "__class__",
+        "__debug__",
+        "__dict__",
+        "__doc__",
+        "__file__",
+        "__import__",
+        "__loader__",
+        "__module__",
+        "__name__",
+        "__package__",
+        "__path__",
+        "__qualname__",
+        "__spec__",
+        "abs",
+        "aiter",
+        "all",
+        "anext",
+        "any",
+        "ascii",
+        "bin",
+        "bool",
+        "breakpoint",
+        "bytearray",
+        "bytes",
+        "callable",
+        "chr",
+        "classmethod",
+        "compile",
+        "complex",
+        "copyright",
+        "credits",
+        "delattr",
+        "dict",
+        "dir",
+        "divmod",
+        "enumerate",
+        "eval",
+        "exec",
+        "exit",
+        "filter",
+        "float",
+        "format",
+        "frozenset",
+        "getattr",
+        "globals",
+        "hasattr",
+        "hash",
+        "help",
+        "hex",
+        "id",
+        "input",
+        "int",
+        "isinstance",
+        "issubclass",
+        "iter",
+        "len",
+        "license",
+        "list",
+        "locals",
+        "map",
+        "max",
+        "memoryview",
+        "min",
+        "next",
+        "object",
+        "oct",
+        "open",
+        "ord",
+        "pow",
+        "print",
+        "property",
+        "quit",
+        "range",
+        "repr",
+        "reversed",
+        "round",
+        "set",
+        "setattr",
+        "slice",
+        "sorted",
+        "staticmethod",
+        "str",
+        "sum",
+        "super",
+        "tuple",
+        "type",
+        "vars",
+        "zip",
+    ];
+    BUILTINS.binary_search(&name).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_builtin;
+
+    #[test]
+    fn builtins_are_sorted_for_binary_search() {
+        for name in [
+            "ArithmeticError",
+            "Exception",
+            "__name__",
+            "abs",
+            "len",
+            "zip",
+            "True",
+        ] {
+            assert!(is_builtin(name), "{name}");
+        }
+        assert!(!is_builtin("numpy"));
+    }
 }

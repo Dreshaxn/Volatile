@@ -101,7 +101,7 @@ export class Repository implements vscode.Disposable {
 	}
 
 	private onDidChangeFile(uri: vscode.Uri): void {
-		if (uri.path.endsWith('.py')) {
+		if (isSourceFile(uri)) {
 			this.markStale(uri);
 		}
 	}
@@ -147,7 +147,7 @@ export class Repository implements vscode.Disposable {
 	private unsavedDocuments(): Map<string, vscode.TextDocument> {
 		const documents = new Map<string, vscode.TextDocument>();
 		for (const document of vscode.workspace.textDocuments) {
-			const relative = document.isDirty && document.uri.path.endsWith('.py') ? this.relativePath(document.uri) : undefined;
+			const relative = document.isDirty && isSourceFile(document.uri) ? this.relativePath(document.uri) : undefined;
 			if (relative !== undefined) {
 				documents.set(relative, document);
 			}
@@ -209,4 +209,9 @@ export class EngineService implements vscode.Disposable {
 		this.repositories.get(key)?.dispose();
 		this.repositories.delete(key);
 	}
+}
+
+/** Whether the engine can analyze a file. The menus in `package.json` have to repeat this condition. */
+function isSourceFile(uri: vscode.Uri): boolean {
+	return uri.path.endsWith('.py');
 }

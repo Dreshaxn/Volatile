@@ -10,13 +10,13 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
+use analysis::receiver;
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Tree};
 
 use crate::error::{EngineError, EngineResult, ErrorCode};
 use crate::outline::{Facts, Parameter, bound_names, facts, header};
-use crate::slice::is_builtin;
-use crate::syntax::{children, definition, docstring, parse, text, walk};
+use crate::syntax::{children, definition, docstring, is_builtin, parse, text, walk};
 use crate::text::{LineIndex, TextRange};
 
 /// Marks where an implementation goes when the practice file does not even show its signature.
@@ -259,6 +259,16 @@ fn find<'tree>(tree: &'tree Tree, source: &str, symbol: &str) -> Option<Node<'tr
     found
 }
 
+fn facts_about(tree: &Tree, source: &str, symbol: &str) -> Option<Facts> {
+    let node = find(tree, source, symbol)?;
+    let is_method = symbol
+        .rsplit_once('.')
+        .and_then(|(parent, _)| definition(find(tree, source, parent)?))
+        .is_some_and(|parent| parent.kind() == "class_definition");
+    let receiver = is_method.then(|| receiver(node, source)).flatten();
+    facts(node, source, receiver)
+}
+
 /// Definitions in a scope, including those below `if` and `try` but not in other definitions.
 fn definitions(scope: Node<'_>) -> Vec<Node<'_>> {
     let mut found = Vec::new();
@@ -317,19 +327,17 @@ pub struct Inspection {
 
 pub fn inspect(reference: &str, practice: &str, symbol: &str) -> EngineResult<Inspection> {
     let reference_tree = parse(reference)?;
-    let expected = find(&reference_tree, reference, symbol)
-        .and_then(|node| facts(node, reference))
-        .ok_or_else(|| {
-            EngineError::new(
-                ErrorCode::UnknownSymbol,
-                format!("{symbol} is not in the session's reference"),
-            )
-        })?;
+    let expected = facts_about(&reference_tree, reference, symbol).ok_or_else(|| {
+        EngineError::new(
+            ErrorCode::UnknownSymbol,
+            format!("{symbol} is not in the session's reference"),
+        )
+    })?;
     let tree = parse(practice)?;
     let lines = LineIndex::new(practice);
     let mut problems = syntax_problems(&tree, practice, &lines);
     let node = find(&tree, practice, symbol);
-    let actual = node.and_then(|node| facts(node, practice));
+    let actual = facts_about(&tree, practice, symbol);
     if let Some(node) = node {
         // A name that the original leaves undefined as well is not the learner's mistake.
         let inherited = find(&reference_tree, reference, symbol)

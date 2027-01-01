@@ -53,7 +53,8 @@ Updated 2026-12-31. `[x]` works and is tested, `[~]` is partial, `[ ]` is not st
 
 ## Engine quality
 - [x] Protocol tests against the real process, cancellation, malformed input, deep nesting
-- [x] 60 tests pass; clippy and rustfmt are clean
+- [x] 76 tests pass; clippy and rustfmt are clean
+- [x] Dependencies are followed through re-exports, `self`, `cls` and any other receiver name
 - [x] File events follow the same rules as opening: ignored files stay out, and a moved or deleted folder stands for its files
 - [x] Slices import: 234 of 240 sampled pip functions; the other 6 do not import in the original either
 - [x] Benchmarks recorded in [HANDOFF.md](HANDOFF.md#8-validation-results)

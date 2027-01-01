@@ -1,12 +1,13 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::incremental::IncrementalProject;
 use crate::model::{
     AnalysisDiagnostic, AttributeFact, BindingAction, DependencyEdge, DependencyReference,
-    DiagnosticKind, FileAnalysis, ImportBinding, ReferenceUsage, ResolvedProject, SymbolId,
+    DiagnosticKind, FileAnalysis, ImportBinding, ReferenceUsage, ResolvedProject, Symbol, SymbolId,
     SymbolKind, SymbolReference,
 };
+use crate::parser::is_source_file;
 
 pub struct ReferenceResolver {
     source_roots: Vec<PathBuf>,
@@ -99,6 +100,42 @@ impl<'file> FileScope<'file> {
     }
 }
 
+/// What resolving one file found out.
+#[derive(Default)]
+pub(crate) struct FileResolution {
+    /// Outgoing dependencies in id order.
+    pub(crate) edges: Vec<DependencyEdge>,
+    pub(crate) diagnostics: Vec<AnalysisDiagnostic>,
+    /// Every module whose appearance, removal, symbols or imports can change the result.
+    pub(crate) modules_read: BTreeSet<String>,
+}
+
+/// What a name in a module stands for.
+#[derive(Clone, PartialEq, Eq)]
+enum Export {
+    Symbol(SymbolId),
+    Module(String),
+}
+
+#[derive(Clone)]
+enum ExportLookup {
+    Found(Export),
+    /// The module has no definition or import of that name.
+    Missing,
+    /// The name leads out of the repository.
+    Outside,
+    /// More than one thing in the repository can be meant.
+    Ambiguous,
+}
+
+/// The answers of one search. A name that is still being looked for counts as missing, which ends
+/// modules that import from each other.
+type ExportAnswers<'index> = HashMap<(&'index Path, &'index str), ExportLookup>;
+
+/// Real packages pass a name on a few times. The limit stops a repository made of nothing but
+/// wildcard imports from using up the time and the stack.
+const MAX_EXPORT_STEPS: usize = 256;
+
 pub(crate) struct ProjectIndex {
     source_roots: Vec<PathBuf>,
     parents: HashMap<SymbolId, Option<SymbolId>>,
@@ -106,6 +143,8 @@ pub(crate) struct ProjectIndex {
     by_file_name: HashMap<PathBuf, HashMap<String, Vec<SymbolId>>>,
     module_files: HashMap<String, Vec<PathBuf>>,
     modules_by_file: HashMap<PathBuf, Vec<String>>,
+    /// The imports through which a file passes on names that it does not define, in source order.
+    module_imports: HashMap<PathBuf, Vec<ImportBinding>>,
 }
 
 impl ProjectIndex {
@@ -124,6 +163,7 @@ impl ProjectIndex {
             by_file_name: HashMap::new(),
             module_files: HashMap::new(),
             modules_by_file: HashMap::new(),
+            module_imports: HashMap::new(),
         }
     }
 
@@ -145,6 +185,8 @@ impl ProjectIndex {
         }
         self.by_file_qualified.insert(path.clone(), qualified);
         self.by_file_name.insert(path.clone(), names);
+        self.module_imports
+            .insert(path.clone(), module_imports(file).cloned().collect());
 
         let mut modules = Vec::new();
         for source_root in &self.source_roots {
@@ -170,6 +212,7 @@ impl ProjectIndex {
         }
         self.by_file_qualified.remove(path);
         self.by_file_name.remove(path);
+        self.module_imports.remove(path);
         for module in self.modules_by_file.remove(path).unwrap_or_default() {
             if let Some(paths) = self.module_files.get_mut(&module) {
                 paths.retain(|candidate| candidate != path);
@@ -192,30 +235,27 @@ impl ProjectIndex {
         }
     }
 
-    /// Every module whose appearance, removal or symbols can change how `file` resolves.
-    pub(crate) fn modules_read_by(&self, file: &FileAnalysis) -> Vec<String> {
-        let mut modules = Vec::new();
+    /// The modules that the imports of a file name directly.
+    fn imported_modules(&self, file: &FileAnalysis) -> BTreeSet<String> {
+        let mut modules = BTreeSet::new();
         for binding in &file.imports {
             let Some(base) = self.imported_module_name(&file.relative_path, binding) else {
                 continue;
             };
             if let Some(name) = &binding.imported_name {
-                modules.push(if base.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{base}.{name}")
-                });
+                modules.insert(submodule(&base, name));
             }
-            modules.push(base);
+            modules.insert(base);
         }
         modules
     }
 
-    /// Resolves every reference of one file in place and returns its outgoing edges in id order.
-    pub(crate) fn resolve_file(
-        &self,
-        file: &mut FileAnalysis,
-    ) -> (Vec<DependencyEdge>, Vec<AnalysisDiagnostic>) {
+    /// Resolves every reference of one file in place.
+    pub(crate) fn resolve_file(&self, file: &mut FileAnalysis) -> FileResolution {
+        let mut resolution = FileResolution {
+            modules_read: self.imported_modules(file),
+            ..FileResolution::default()
+        };
         let FileAnalysis {
             relative_path,
             symbols,
@@ -225,10 +265,15 @@ impl ProjectIndex {
             ..
         } = file;
         let scope = FileScope::new(imports, binding_facts, attribute_facts);
-        let mut diagnostics = Vec::new();
         let mut dependencies = BTreeMap::<(SymbolId, SymbolId), Vec<DependencyReference>>::new();
         for symbol in symbols {
-            for reference in &mut symbol.references {
+            let Symbol {
+                id,
+                receiver,
+                references,
+                ..
+            } = symbol;
+            for reference in references {
                 // An earlier resolution may have turned this call into a constructor call.
                 if reference.usage == ReferenceUsage::ConstructorCall {
                     reference.usage = if reference.access_path.len() > 1 {
@@ -239,10 +284,11 @@ impl ProjectIndex {
                 }
                 reference.resolved_target = self.resolve_reference(
                     relative_path,
-                    &symbol.id,
+                    id,
+                    receiver.as_deref(),
                     reference,
                     &scope,
-                    &mut diagnostics,
+                    &mut resolution,
                 );
                 if let Some(target) = &reference.resolved_target {
                     if matches!(
@@ -253,7 +299,7 @@ impl ProjectIndex {
                         reference.usage = ReferenceUsage::ConstructorCall;
                     }
                     dependencies
-                        .entry((symbol.id.clone(), target.clone()))
+                        .entry((id.clone(), target.clone()))
                         .or_default()
                         .push(DependencyReference {
                             usage: reference.usage,
@@ -262,7 +308,7 @@ impl ProjectIndex {
                 }
             }
         }
-        let edges = dependencies
+        resolution.edges = dependencies
             .into_iter()
             .map(|((source, target), references)| DependencyEdge {
                 source,
@@ -270,16 +316,17 @@ impl ProjectIndex {
                 references,
             })
             .collect();
-        (edges, diagnostics)
+        resolution
     }
 
     fn resolve_reference(
         &self,
         current_path: &Path,
         source_id: &SymbolId,
+        receiver: Option<&str>,
         reference: &SymbolReference,
         file: &FileScope<'_>,
-        diagnostics: &mut Vec<AnalysisDiagnostic>,
+        resolution: &mut FileResolution,
     ) -> Option<SymbolId> {
         if reference.access_path.is_empty() {
             return None;
@@ -301,71 +348,58 @@ impl ProjectIndex {
                 source_id,
                 &reference.access_path[0],
                 file,
-                diagnostics,
+                resolution,
             );
         }
 
         let first = &reference.access_path[0];
         let remainder = &reference.access_path[1..];
 
-        if first == "self" {
-            let parent = self.parents.get(source_id)?.as_ref()?;
-            if parent.kind != SymbolKind::Class {
-                return None;
+        if receiver == Some(first.as_str()) {
+            let class = self.parents.get(source_id)?.as_ref()?;
+            let member = self.lookup_member(class, remainder).or_else(|| {
+                let (attribute, member) = remainder.split_first()?;
+                if member.is_empty() {
+                    return None;
+                }
+                let class = self.resolve_attribute_type(
+                    current_path,
+                    source_id,
+                    class,
+                    attribute,
+                    file,
+                    resolution,
+                )?;
+                self.lookup_member(&class, member)
+            });
+            // A receiver can also be annotated with a class that has more members than its own.
+            if member.is_some() {
+                return member;
             }
-            return self
-                .lookup_qualified(
-                    &parent.relative_path,
-                    &format!("{}.{}", parent.qualified_name, remainder.join(".")),
-                )
-                .or_else(|| {
-                    let (attribute, member) = remainder.split_first()?;
-                    if member.is_empty() {
-                        return None;
-                    }
-                    let class = self.resolve_attribute_type(
-                        current_path,
-                        source_id,
-                        parent,
-                        attribute,
-                        file,
-                        diagnostics,
-                    )?;
-                    self.lookup_qualified(
-                        &class.relative_path,
-                        &format!("{}.{}", class.qualified_name, member.join(".")),
-                    )
-                });
         }
 
         let local_binding = file.local_binding(source_id, first, reference.byte_range.start);
         if local_binding.is_none() {
             if let Some(target) =
-                self.resolve_module_access(current_path, &reference.access_path, file, diagnostics)
+                self.resolve_module_access(current_path, &reference.access_path, file, resolution)
             {
                 return Some(target);
             }
 
             if let Some(base) =
-                self.resolve_single_name(current_path, source_id, first, file, diagnostics)
+                self.resolve_single_name(current_path, source_id, first, file, resolution)
                 && base.kind == SymbolKind::Class
             {
-                return self.lookup_qualified(
-                    &base.relative_path,
-                    &format!("{}.{}", base.qualified_name, remainder.join(".")),
-                );
+                return self.lookup_member(&base, remainder);
             }
         }
 
         if let Some(BindingAction::BindType(type_path)) = local_binding
             && let Some(base) =
-                self.resolve_type_path(current_path, source_id, type_path, file, diagnostics)
+                self.resolve_type_path(current_path, source_id, type_path, file, resolution)
             && base.kind == SymbolKind::Class
         {
-            return self.lookup_qualified(
-                &base.relative_path,
-                &format!("{}.{}", base.qualified_name, remainder.join(".")),
-            );
+            return self.lookup_member(&base, remainder);
         }
 
         None
@@ -377,27 +411,23 @@ impl ProjectIndex {
         source_id: &SymbolId,
         access_path: &[String],
         file: &FileScope<'_>,
-        diagnostics: &mut Vec<AnalysisDiagnostic>,
+        resolution: &mut FileResolution,
     ) -> Option<SymbolId> {
         match access_path {
             [] => None,
-            [name] => self.resolve_single_name(current_path, source_id, name, file, diagnostics),
+            [name] => self.resolve_single_name(current_path, source_id, name, file, resolution),
             _ => self
-                .resolve_module_access(current_path, access_path, file, diagnostics)
+                .resolve_module_access(current_path, access_path, file, resolution)
                 .or_else(|| {
                     let base = self.resolve_single_name(
                         current_path,
                         source_id,
                         &access_path[0],
                         file,
-                        diagnostics,
+                        resolution,
                     )?;
-                    (base.kind == SymbolKind::Class).then(|| {
-                        self.lookup_qualified(
-                            &base.relative_path,
-                            &format!("{}.{}", base.qualified_name, access_path[1..].join(".")),
-                        )
-                    })?
+                    (base.kind == SymbolKind::Class)
+                        .then(|| self.lookup_member(&base, &access_path[1..]))?
                 }),
         }
     }
@@ -408,7 +438,7 @@ impl ProjectIndex {
         source_id: &SymbolId,
         name: &str,
         file: &FileScope<'_>,
-        diagnostics: &mut Vec<AnalysisDiagnostic>,
+        resolution: &mut FileResolution,
     ) -> Option<SymbolId> {
         if source_id.qualified_name == name {
             return Some(source_id.clone());
@@ -423,7 +453,7 @@ impl ProjectIndex {
         }
 
         let binding = file.imports.get(name)?;
-        self.resolve_import_symbol(current_path, binding, diagnostics)
+        self.resolve_import_symbol(current_path, binding, resolution)
     }
 
     fn resolve_lexical_child(
@@ -453,22 +483,25 @@ impl ProjectIndex {
         current_path: &Path,
         access_path: &[String],
         file: &FileScope<'_>,
-        diagnostics: &mut Vec<AnalysisDiagnostic>,
+        resolution: &mut FileResolution,
     ) -> Option<SymbolId> {
         let binding = file.imports.get(access_path[0].as_str())?;
         let base_module = self.imported_module_name(current_path, binding)?;
-        let imported_submodule = binding.imported_name.as_ref().map(|imported_name| {
-            if base_module.is_empty() {
-                imported_name.clone()
-            } else {
-                format!("{base_module}.{imported_name}")
+        let target_module = match &binding.imported_name {
+            Some(name) => {
+                let module = submodule(&base_module, name);
+                if self.module_files.contains_key(&module) {
+                    module
+                } else if let Some(Export::Module(module)) =
+                    self.exported(&base_module, name, resolution)
+                {
+                    module
+                } else {
+                    // `from library import Store` binds a member of the module. Reading
+                    // `Store.load` as a module access would find an unrelated top-level `load`.
+                    return None;
+                }
             }
-        });
-        let target_module = match imported_submodule {
-            // `from library import Store` binds a member of the module. Reading `Store.load` as a
-            // module access would find an unrelated top-level `load`.
-            Some(module) if !self.module_files.contains_key(&module) => return None,
-            Some(module) => module,
             None => base_module,
         };
         let module_components = target_module.split('.').collect::<Vec<_>>();
@@ -490,32 +523,37 @@ impl ProjectIndex {
             return None;
         }
         let module_file =
-            self.unique_module_file(&target_module, current_path, binding, diagnostics)?;
+            self.unique_module_file(&target_module, current_path, binding, resolution)?;
         self.lookup_qualified(&module_file, &symbol_path.join("."))
+            .or_else(|| {
+                // After `import a.b`, `a.name` says nothing about the members of `a.b`.
+                let is_module_named = consumed == module_components.len()
+                    || binding.imported_name.is_some()
+                    || binding.local_name != module_components[0];
+                is_module_named
+                    .then(|| self.resolve_export_path(&target_module, symbol_path, resolution))?
+            })
     }
 
     fn resolve_import_symbol(
         &self,
         current_path: &Path,
         binding: &ImportBinding,
-        diagnostics: &mut Vec<AnalysisDiagnostic>,
+        resolution: &mut FileResolution,
     ) -> Option<SymbolId> {
         let imported_name = binding.imported_name.as_deref()?;
         let module = self.imported_module_name(current_path, binding)?;
-        if let Some(module_file) =
-            self.unique_module_file(&module, current_path, binding, diagnostics)
-            && let Some(symbol) = self.lookup_qualified(&module_file, imported_name)
+        if self
+            .unique_module_file(&module, current_path, binding, resolution)
+            .is_some()
+            && let Some(Export::Symbol(symbol)) = self.exported(&module, imported_name, resolution)
         {
             return Some(symbol);
         }
 
-        let submodule = if module.is_empty() {
-            imported_name.to_owned()
-        } else {
-            format!("{module}.{imported_name}")
-        };
+        let submodule = submodule(&module, imported_name);
         let submodule_file =
-            self.unique_module_file(&submodule, current_path, binding, diagnostics)?;
+            self.unique_module_file(&submodule, current_path, binding, resolution)?;
         self.lookup_qualified(&submodule_file, imported_name)
             .or_else(|| {
                 self.by_file_name
@@ -556,14 +594,14 @@ impl ProjectIndex {
         module: &str,
         current_path: &Path,
         binding: &ImportBinding,
-        diagnostics: &mut Vec<AnalysisDiagnostic>,
+        resolution: &mut FileResolution,
     ) -> Option<PathBuf> {
         let paths = self.module_files.get(module)?;
         match paths.as_slice() {
             [path] => Some(path.clone()),
             [] => None,
             _ => {
-                diagnostics.push(AnalysisDiagnostic {
+                resolution.diagnostics.push(AnalysisDiagnostic {
                     kind: DiagnosticKind::AmbiguousModule,
                     message: format!(
                         "{} imports module '{module}', which matches multiple analyzed files",
@@ -585,7 +623,7 @@ impl ProjectIndex {
         class: &SymbolId,
         attribute: &str,
         file: &FileScope<'_>,
-        diagnostics: &mut Vec<AnalysisDiagnostic>,
+        resolution: &mut FileResolution,
     ) -> Option<SymbolId> {
         let mut resolved: Option<SymbolId> = None;
         for fact in file.attributes.get(&(class, attribute))? {
@@ -594,7 +632,7 @@ impl ProjectIndex {
                 source_id,
                 fact.type_path.as_ref()?,
                 file,
-                diagnostics,
+                resolution,
             )?;
             if target.kind != SymbolKind::Class
                 || resolved.as_ref().is_some_and(|other| *other != target)
@@ -608,6 +646,179 @@ impl ProjectIndex {
 
     fn lookup_qualified(&self, path: &Path, qualified_name: &str) -> Option<SymbolId> {
         unique(self.by_file_qualified.get(path)?.get(qualified_name)?)
+    }
+
+    fn lookup_member(&self, class: &SymbolId, member: &[String]) -> Option<SymbolId> {
+        self.lookup_qualified(
+            &class.relative_path,
+            &format!("{}.{}", class.qualified_name, member.join(".")),
+        )
+    }
+
+    /// Finds what `name` stands for in a module, also when the module only passes it on.
+    fn exported<'index>(
+        &'index self,
+        module: &str,
+        name: &'index str,
+        resolution: &mut FileResolution,
+    ) -> Option<Export> {
+        match self.find_export(module, name, &mut HashMap::new(), resolution) {
+            ExportLookup::Found(export) => Some(export),
+            ExportLookup::Missing | ExportLookup::Outside | ExportLookup::Ambiguous => None,
+        }
+    }
+
+    fn find_export<'index>(
+        &'index self,
+        module: &str,
+        name: &'index str,
+        answers: &mut ExportAnswers<'index>,
+        resolution: &mut FileResolution,
+    ) -> ExportLookup {
+        resolution.modules_read.insert(module.to_owned());
+        let files = self.module_files.get(module).map(Vec::as_slice);
+        let path = match files.unwrap_or_default() {
+            [path] => path.as_path(),
+            [] => return ExportLookup::Outside,
+            _ => return ExportLookup::Ambiguous,
+        };
+        if let Some(answer) = answers.get(&(path, name)) {
+            return answer.clone();
+        }
+        if answers.len() >= MAX_EXPORT_STEPS {
+            return ExportLookup::Ambiguous;
+        }
+        answers.insert((path, name), ExportLookup::Missing);
+        let answer = match self.lookup_qualified(path, name) {
+            Some(symbol) => ExportLookup::Found(Export::Symbol(symbol)),
+            None => self.find_import(path, name, answers, resolution),
+        };
+        answers.insert((path, name), answer.clone());
+        answer
+    }
+
+    /// Finds what a name stands for that a module imports. The last import wins, as it does when
+    /// the module runs, except that imports in branches are alternatives. They have to agree, and
+    /// those from outside the repository do not count against one that is known.
+    fn find_import<'index>(
+        &'index self,
+        path: &'index Path,
+        name: &'index str,
+        answers: &mut ExportAnswers<'index>,
+        resolution: &mut FileResolution,
+    ) -> ExportLookup {
+        let mut found: Option<Export> = None;
+        let mut leads_outside = false;
+        // A wildcard import from outside the repository could bind any name. After that, no other
+        // wildcard can prove anything, but an import that spells out the name is still trusted.
+        let mut trusts_wildcards = !name.starts_with('_');
+        for binding in self.module_imports.get(path).into_iter().flatten().rev() {
+            let lookup = if !binding.is_wildcard {
+                if binding.local_name != name {
+                    continue;
+                }
+                self.follow_import(path, binding, answers, resolution)
+            } else if trusts_wildcards {
+                let base = self.imported_module_name(path, binding);
+                base.map_or(ExportLookup::Outside, |base| {
+                    self.find_export(&base, name, answers, resolution)
+                })
+            } else {
+                continue;
+            };
+            let binds_name = match lookup {
+                ExportLookup::Found(export) => {
+                    if found.as_ref().is_some_and(|other| *other != export) {
+                        return ExportLookup::Ambiguous;
+                    }
+                    found = Some(export);
+                    true
+                }
+                ExportLookup::Missing => false,
+                ExportLookup::Ambiguous => return ExportLookup::Ambiguous,
+                ExportLookup::Outside => {
+                    leads_outside = true;
+                    trusts_wildcards &= !binding.is_wildcard;
+                    !binding.is_wildcard
+                }
+            };
+            if binds_name && !binding.is_conditional {
+                break;
+            }
+        }
+        match found {
+            Some(export) => ExportLookup::Found(export),
+            None if leads_outside => ExportLookup::Outside,
+            None => ExportLookup::Missing,
+        }
+    }
+
+    /// Finds what the import of one name refers to.
+    fn follow_import<'index>(
+        &'index self,
+        path: &Path,
+        binding: &'index ImportBinding,
+        answers: &mut ExportAnswers<'index>,
+        resolution: &mut FileResolution,
+    ) -> ExportLookup {
+        let Some(base) = self.imported_module_name(path, binding) else {
+            return ExportLookup::Outside;
+        };
+        let module = match &binding.imported_name {
+            Some(name) => {
+                let found = self.find_export(&base, name, answers, resolution);
+                if matches!(found, ExportLookup::Found(_) | ExportLookup::Ambiguous) {
+                    return found;
+                }
+                submodule(&base, name)
+            }
+            // `import a.b` binds `a`, unlike `import a.b as c`.
+            None => match base.split_once('.') {
+                Some((first, _)) if first == binding.local_name => first.to_owned(),
+                _ => base,
+            },
+        };
+        resolution.modules_read.insert(module.clone());
+        match self.module_files.get(&module).map_or(0, Vec::len) {
+            0 => ExportLookup::Outside,
+            1 => ExportLookup::Found(Export::Module(module)),
+            _ => ExportLookup::Ambiguous,
+        }
+    }
+
+    /// Follows names from a module through what it passes on, up to a definition.
+    fn resolve_export_path(
+        &self,
+        module: &str,
+        access_path: &[String],
+        resolution: &mut FileResolution,
+    ) -> Option<SymbolId> {
+        let mut module = module.to_owned();
+        let mut remainder = access_path;
+        while let Some((name, rest)) = remainder.split_first() {
+            match self.exported(&module, name, resolution)? {
+                Export::Symbol(symbol) if rest.is_empty() => return Some(symbol),
+                Export::Symbol(symbol) => return self.lookup_member(&symbol, rest),
+                Export::Module(next) => module = next,
+            }
+            remainder = rest;
+        }
+        None
+    }
+}
+
+/// The imports that bind names in the module itself and not only in one of its functions.
+pub(crate) fn module_imports(file: &FileAnalysis) -> impl Iterator<Item = &ImportBinding> {
+    file.imports
+        .iter()
+        .filter(|binding| binding.is_module_level)
+}
+
+fn submodule(module: &str, name: &str) -> String {
+    if module.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{module}.{name}")
     }
 }
 
@@ -624,11 +835,7 @@ fn module_name(path: &Path, source_root: &Path) -> Option<String> {
     } else {
         path.strip_prefix(source_root).ok()?
     };
-    if relative
-        .extension()
-        .and_then(|extension| extension.to_str())
-        != Some("py")
-    {
+    if !is_source_file(relative) {
         return None;
     }
 
@@ -636,8 +843,8 @@ fn module_name(path: &Path, source_root: &Path) -> Option<String> {
         .components()
         .filter_map(|component| component.as_os_str().to_str().map(str::to_owned))
         .collect::<Vec<_>>();
-    let file = parts.pop()?;
-    let stem = file.strip_suffix(".py")?;
+    parts.pop()?;
+    let stem = relative.file_stem()?.to_str()?;
     if stem != "__init__" {
         parts.push(stem.to_owned());
     }

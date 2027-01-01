@@ -77,6 +77,11 @@ engine/                        Rust workspace                  DONE
 | The engine emits facts (steps, concepts, calls), never prose | Text is localized in TypeScript, and lessons cannot claim something that is not in the code |
 | Trace is labelled static: calls in source order with `branch`, `loop`, `error`, `deferred` conditions | It is not a runtime recording and must not be presented as one |
 | Python only | It is the only language the existing engine supports |
+| The resolver follows names through modules that only pass them on (`from .core import build` in `__init__.py`), up to the definition (`find_export` in `resolver.rs`) | Packages publish their interface this way. Without it, plans missed dependencies and listed the repository's own package as third party |
+| Imports in `if` and `try` branches are alternatives: they have to agree, or the name stays unresolved. Alternatives outside the repository do not count | `os.path` is either `posixpath` or `ntpath`, and nothing in the code says which. A Python fallback for a C module is still the code that a learner can read |
+| While a file is resolved, the engine records every module it looked at, found or not (`modules_read`), and resolves the file again when one of them changes | An edit reaches everyone who got a name through other modules, and nobody else. Following all importers of importers would resolve most of a project on every edit |
+| A method's receiver is its first parameter, whatever its name (`receiver` in `parser.rs`) | `self` and `cls` are only conventions. The resolver, the outline and the practice check used three different rules before |
+| What the engine crate knows about Python syntax is in `syntax.rs`, and which files count as source is decided by `is_source_file` in `parser.rs` | One place to look when a second language is added. There is deliberately no plug-in interface yet |
 | The engine starts with the first question and then stays | Costs nothing for people who only edit code. Opening an index is fast enough to wait for |
 | The extension remembers which paths may be stale and looks at the editors only when it sends them | One rule covers typing, saving, reverting, closing and restarts, and an open unsaved file always wins over the disk |
 | Unreadable output ends the engine process | Nobody can tell which request the line answered, so one of them would wait forever |
@@ -125,7 +130,7 @@ Created:
 | Workspace | `engine/Cargo.toml`, `engine/Cargo.lock` |
 | Parsing, resolution, isolation | `engine/crates/analysis/src/{model,parser,reference,resolver,isolation,incremental,lib}.rs` (`incremental.rs` is new; `model`, `parser`, `resolver` were extended) |
 | Index, discovery, fingerprints | `engine/crates/volatile-engine/src/workspace.rs` |
-| Positions (UTF-16), syntax helpers | `text.rs`, `syntax.rs` (same folder, as are the following) |
+| Positions (UTF-16); Python syntax helpers and built-in names | `text.rs`; `syntax.rs` (same folder, as are the following) |
 | Selection to symbols | `selection.rs` |
 | Ranking; graph questions | `rank.rs`; `graph.rs` |
 | Facts about a definition | `outline.rs` |
@@ -217,6 +222,9 @@ Sessions live in the extension's `globalStorageUri` under `repositories/<hash of
 14. The first-run dialog cannot be closed with Escape; a new profile needs "Continue without Signing In" and then "Get Started".
 15. `AGENTS.md` asks for two things that are missing: autocomplete must not leak the answer (while the original is open, VS Code's word-based suggestions can offer its words in the practice file), and selecting a whole file should let the learner narrow the scope (today every definition in it is selected).
 16. The binary is not packaged with the product. A build looks for it in `extensions/volatile/bin/`, and nothing puts it there yet.
+17. Module-level variables are not symbols. A plan whose code imports a constant from its own package can still list that package in `externalModules` as `thirdParty` (13 of 373 sampled plans; 20 before re-exports were followed). Do not show that list as "third party" without handling this.
+18. When a module defines a name and a later import replaces it, the definition wins. Wildcard imports in the file that uses a name are not followed. Both rules are older than the support for re-exports.
+19. A slice holds only Python files. Code that reads a data file while it is imported fails in a practice, like `requests` in pip 25.2 with `certifi/cacert.pem`.
 
 ## 7. Build and test commands
 
@@ -251,9 +259,12 @@ The launcher prints JSON with a `cdpPort`; attach with `npx --no-install @playwr
 
 | Check | Result |
 | --- | --- |
-| `cargo test` | 60 passed, 0 failed |
+| `cargo test` | 76 passed, 0 failed |
 | `cargo clippy --all-targets`, `cargo fmt --check` | clean |
 | `slice_soak.py` on pip (398 files), seeds 11 and 12, 120 functions each | 234 import, 0 fail, 6 do not import in the original either |
+| `slice_soak.py` on pip 25.2 (402 files), seeds 11 to 13, 60 functions each, 2026-12-31 | 169 import, 10 fail because of the missing `cacert.pem`, 1 does not import in the original either. The engine before re-exports gives the same counts for seeds 11 and 12 |
+| Old and new engine on pip, pydantic, openai, httpx, requests, oauthlib and the standard library | no dependency lost, 1,615 references gained; diagnostics and facts identical |
+| Random edits of generated packages (script not kept) | about 191,000 updates, each equal to resolving everything again |
 | `pnpm install`, `pnpm run electron`, `pnpm run build-fast` | succeed (see the workarounds) |
 | Launch with a throwaway profile | starts; window title "… — Volatile Dev"; Volatile mark shown |
 | `pnpm run test-extension -l volatile` | 18 passed, 0 failed. Tests that need the engine are skipped when it was not built |

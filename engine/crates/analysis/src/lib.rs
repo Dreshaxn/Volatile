@@ -16,7 +16,7 @@ pub use model::{
     FastApiOperation, FileAnalysis, ImportBinding, ReferenceUsage, ResolvedProject, RouteInfo,
     ShadowedDefinition, Symbol, SymbolId, SymbolKind, SymbolReference,
 };
-pub use parser::{ParserError, PythonParser};
+pub use parser::{ParserError, PythonParser, is_source_file, receiver};
 pub use reference::{
     ReferenceParseError, SourceReference, SymbolSelection, SymbolSelectionError, select_symbol,
 };
