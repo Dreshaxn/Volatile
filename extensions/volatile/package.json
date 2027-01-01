@@ -1,0 +1,83 @@
+{
+  "name": "volatile",
+  "displayName": "%displayName%",
+  "description": "%description%",
+  "icon": "media/icon.png",
+  "version": "10.0.0",
+  "publisher": "vscode",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.67.0"
+  },
+  "categories": [
+    "Education"
+  ],
+  "capabilities": {
+    "virtualWorkspaces": {
+      "supported": false,
+      "description": "%capabilities.virtualWorkspaces.description%"
+    },
+    "untrustedWorkspaces": {
+      "supported": true
+    }
+  },
+  "activationEvents": [
+    "onLanguage:python"
+  ],
+  "main": "./out/extension",
+  "contributes": {
+    "configuration": {
+      "title": "Volatile",
+      "properties": {
+        "volatile.engine.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "%config.engine.path%"
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "volatile.rebuildInIsolation",
+        "title": "%command.rebuildInIsolation%",
+        "category": "Volatile"
+      },
+      {
+        "command": "volatile.resumePractice",
+        "title": "%command.resumePractice%",
+        "category": "Volatile"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "volatile.rebuildInIsolation",
+          "when": "editorLangId == python && resourceExtname == .py && !inReferenceSearchEditor",
+          "group": "1_volatile@1"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "volatile.rebuildInIsolation",
+          "when": "resourceExtname == .py && !explorerResourceIsFolder",
+          "group": "4_volatile@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "volatile.rebuildInIsolation",
+          "when": "editorLangId == python"
+        },
+        {
+          "command": "volatile.resumePractice",
+          "when": "workspaceFolderCount > 0"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "compile": "gulp compile-extension:volatile",
+    "watch": "gulp watch-extension:volatile"
+  }
+}

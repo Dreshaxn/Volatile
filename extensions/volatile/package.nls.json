@@ -1,0 +1,8 @@
+{
+	"displayName": "Volatile",
+	"description": "Learn from real code by rebuilding it in isolation.",
+	"capabilities.virtualWorkspaces.description": "The analysis engine reads the repository from disk.",
+	"command.rebuildInIsolation": "Rebuild in Isolation",
+	"command.resumePractice": "Resume Practice",
+	"config.engine.path": "The path of the `volatile-engine` executable. Leave this empty to use the one that comes with Volatile."
+}

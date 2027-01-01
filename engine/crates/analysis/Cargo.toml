@@ -1,0 +1,11 @@
+[package]
+name = "analysis"
+description = "CodeSomething's Python analysis library, imported from commit b4030a8 and extended with incremental resolution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tree-sitter.workspace = true
+tree-sitter-python.workspace = true

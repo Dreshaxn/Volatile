@@ -9,11 +9,16 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'url';
 import * as path from 'path';
 import * as os from 'os';
+import { mkdirSync } from 'fs';
 
 const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const { defineConfig } = require('@vscode/test-cli');
+
+// Unlike the other temporary folders here, this one has to exist: its tests need an open workspace.
+const volatileWorkspace = path.join(os.tmpdir(), 'volatile-tests');
+mkdirSync(volatileWorkspace, { recursive: true });
 
 /**
  * A list of extension folders who have opted into tests, or configuration objects.
@@ -87,6 +92,11 @@ const extensions = [
 	},
 	{
 		label: 'git-base',
+		mocha: { timeout: 60_000 }
+	},
+	{
+		label: 'volatile',
+		workspaceFolder: volatileWorkspace,
 		mocha: { timeout: 60_000 }
 	},
 	{
