@@ -1,0 +1,140 @@
+{
+  "name": "volatile",
+  "displayName": "%displayName%",
+  "description": "%description%",
+  "icon": "media/icon.png",
+  "version": "10.0.0",
+  "publisher": "vscode",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.67.0"
+  },
+  "categories": [
+    "Education"
+  ],
+  "capabilities": {
+    "virtualWorkspaces": {
+      "supported": false,
+      "description": "%capabilities.virtualWorkspaces.description%"
+    },
+    "untrustedWorkspaces": {
+      "supported": true
+    }
+  },
+  "activationEvents": [
+    "onLanguage:python"
+  ],
+  "main": "./out/extension",
+  "contributes": {
+    "configuration": {
+      "title": "Volatile",
+      "properties": {
+        "volatile.engine.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "%config.engine.path%"
+        }
+      }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "volatile",
+          "title": "Volatile",
+          "icon": "media/volatile.svg"
+        }
+      ]
+    },
+    "views": {
+      "volatile": [
+        {
+          "id": "volatile.practice",
+          "name": "%view.practice%",
+          "icon": "media/volatile.svg",
+          "contextualTitle": "Volatile"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "volatile.practice",
+        "contents": "%view.practice.welcome%",
+        "when": "volatile.hasNoPractice"
+      }
+    ],
+    "commands": [
+      {
+        "command": "volatile.rebuildInIsolation",
+        "title": "%command.rebuildInIsolation%",
+        "category": "Volatile"
+      },
+      {
+        "command": "volatile.resumePractice",
+        "title": "%command.resumePractice%",
+        "category": "Volatile"
+      },
+      {
+        "command": "volatile.previousTask",
+        "title": "%command.previousTask%",
+        "category": "Volatile",
+        "icon": "$(arrow-up)",
+        "enablement": "volatile.hasPreviousTask"
+      },
+      {
+        "command": "volatile.nextTask",
+        "title": "%command.nextTask%",
+        "category": "Volatile",
+        "icon": "$(arrow-down)",
+        "enablement": "volatile.hasNextTask"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "volatile.previousTask",
+          "when": "view == volatile.practice && !volatile.hasNoPractice",
+          "group": "navigation@1"
+        },
+        {
+          "command": "volatile.nextTask",
+          "when": "view == volatile.practice && !volatile.hasNoPractice",
+          "group": "navigation@2"
+        },
+        {
+          "command": "volatile.resumePractice",
+          "when": "view == volatile.practice && !volatile.hasNoPractice",
+          "group": "1_practice@1"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "volatile.rebuildInIsolation",
+          "when": "editorLangId == python && resourceExtname == .py && !inReferenceSearchEditor",
+          "group": "1_volatile@1"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "volatile.rebuildInIsolation",
+          "when": "resourceExtname == .py && !explorerResourceIsFolder",
+          "group": "4_volatile@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "volatile.rebuildInIsolation",
+          "when": "editorLangId == python"
+        },
+        {
+          "command": "volatile.resumePractice",
+          "when": "workspaceFolderCount > 0"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "compile": "gulp compile-extension:volatile",
+    "watch": "gulp watch-extension:volatile"
+  }
+}

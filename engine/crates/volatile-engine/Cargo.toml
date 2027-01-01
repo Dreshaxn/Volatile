@@ -1,0 +1,16 @@
+[package]
+name = "volatile-engine"
+description = "Persistent code intelligence process for Volatile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+analysis = { path = "../analysis" }
+ignore.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tree-sitter.workspace = true
+tree-sitter-python.workspace = true

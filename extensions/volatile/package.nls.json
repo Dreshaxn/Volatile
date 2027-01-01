@@ -1,0 +1,12 @@
+{
+	"displayName": "Volatile",
+	"description": "Learn from real code by rebuilding it in isolation.",
+	"capabilities.virtualWorkspaces.description": "The analysis engine reads the repository from disk.",
+	"command.rebuildInIsolation": "Rebuild in Isolation",
+	"command.resumePractice": "Resume Practice",
+	"command.nextTask": "Go to Next Task",
+	"command.previousTask": "Go to Previous Task",
+	"view.practice": "Practice",
+	"view.practice.welcome": "Learn from real code by rebuilding it. Place the cursor in a Python function to start.\n[Rebuild in Isolation](command:volatile.rebuildInIsolation)",
+	"config.engine.path": "The path of the `volatile-engine` executable. Leave this empty to use the one that comes with Volatile."
+}

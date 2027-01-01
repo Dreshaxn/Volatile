@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/analysis", "crates/volatile-engine"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+tree-sitter = "0.25"
+tree-sitter-python = "0.25"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ignore = "0.4"
+
+[profile.dev]
+# Keeps the target folder small; line tables are enough for backtraces.
+debug = "line-tables-only"
+
+[profile.release]
+debug = false
+lto = "thin"
