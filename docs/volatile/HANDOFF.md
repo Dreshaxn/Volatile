@@ -2,7 +2,7 @@
 
 Checkpoint of 2026-12-31. This document is meant to be enough for someone with no other context to continue. Read it first, then the owner's guidance in [AGENTS.md](../../AGENTS.md), [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) (the checklist) and [ROADMAP.md](ROADMAP.md) (the order of work).
 
-**In one paragraph:** the deterministic engine (Rust) is implemented and tested, the VS Code fork is branded and starts, and the built-in extension turns a selection into practice: right-clicking a Python function and choosing **Rebuild in Isolation** shows the planned tasks, copies the code they need into a session of its own with every task's implementation hidden, and opens the practice file. Sessions survive restarts. There are **no hints, no evaluation, no plan view and no AI yet**, so nothing tells a learner whether an attempt is right. Nothing is committed; everything below is in the working tree.
+**In one paragraph:** the deterministic engine (Rust) is implemented and tested, the VS Code fork is branded and starts, and the built-in extension turns a selection into practice: right-clicking a Python function and choosing **Rebuild in Isolation** shows the planned tasks, copies the code they need into a session of its own with every task's implementation hidden, and opens the practice file. A view in the activity bar shows the tasks, which one is current and which ones were started. Sessions survive restarts. There are **no hints, no evaluation and no AI yet**, so nothing tells a learner whether an attempt is right. Everything described here is on the branch `volatile/resolver-fixes`; `main` is still plain VS Code.
 
 ## 1. Original objectives
 
@@ -56,7 +56,8 @@ VS Code fork (branding only)
     ├── engine client          JSON-RPC over stdio             DONE
     ├── Rebuild in Isolation   scope and plan in a quick pick   DONE
     ├── sessions               practice files, resume           DONE
-    ├── evaluation, hints, views                               NOT STARTED
+    ├── plan view, status bar   tasks, progress, navigation     DONE
+    ├── evaluation, hints                                      NOT STARTED
     └── AI providers           optional; everything else works without them
 engine/                        Rust workspace                  DONE
 ├── crates/analysis            parsing, resolution, isolation (from CodeSomething, extended)
@@ -92,6 +93,12 @@ engine/                        Rust workspace                  DONE
 | A session is refused if the code changed between the plan, the slice and the fingerprints | A session has to describe one state of the code |
 | Sessions that cannot be read are skipped and logged, never deleted | They may come from a newer version, or hold work that can be repaired |
 | Resuming returns to the last cursor position; choosing a task goes to that task | The editor already remembers the position |
+| The view and the status bar work out everything again from the active editor, the session and the disk after each change (`tracker.ts`), with a pause of 200 ms | No order of events can leave them wrong. The engine is asked only while a practice is open or the view is visible |
+| The cursor decides which task is current | A learner who scrolls to another task and types has turned to it. A separate "start task" button could disagree with the editor |
+| Progress is "Not started", "In progress" or "Not in the file", never "done" | Only evaluation can say that, and it does not exist. "In progress" means that the body is no longer a placeholder, right or wrong |
+| The view never shows packages from outside the repository | `externalModules` can contain the repository's own package (known problem 17) |
+| References open the copy in `practice/`, not the original | The original can show a hidden implementation right next to them |
+| After asking the tree to select a task, the view looks at what is selected and tries again (`selectTask`) | A tree that was hidden is still loading. The workbench then ignores the request or fails with "Tree element not found" |
 | Practice files carry the badge `P` (file decoration), and Python files activate the extension | The original and its practice file have the same name, and both can be open after a restart |
 
 ### Reused from CodeSomething, and what is missing
@@ -110,14 +117,13 @@ engine/                        Rust workspace                  DONE
 **Partial:**
 
 - Branding: the first-run dialog (`src/vs/workbench/contrib/welcomeOnboarding/browser/onboardingVariationA.ts`, lines 191 and 508) still says "Welcome to VS Code" and offers GitHub Copilot sign-in, and the built-in chat still occupies the secondary sidebar. The high-contrast watermark was never seen on screen, because that dialog covered it.
-- Selection commands: of the five planned ones only `Volatile: Rebuild in Isolation` is contributed. It does not accept folders. `media/volatile.svg` (activity bar) is still unused.
-- Source changes: noticed and named when a practice is resumed. There is no refresh yet.
-- Task navigation: running Rebuild in Isolation in a practice file, or again on the original, lists the tasks of that practice.
+- Selection commands: of the five planned ones only `Volatile: Rebuild in Isolation` is contributed. It does not accept folders.
+- Source changes: the view names the changed definitions while a practice is shown, also when another program changed them. There is no refresh yet.
 - P1 exploration, graph and trace: engine side done, no UI.
 
-**Completed (extension, tested):** engine client, engine lookup and restart, unsaved text and file events, `Volatile: Rebuild in Isolation` up to the practice file, session storage, `Volatile: Resume Practice`.
+**Completed (extension, tested):** engine client, engine lookup and restart, unsaved text and file events, `Volatile: Rebuild in Isolation` up to the practice file, session storage, `Volatile: Resume Practice`, plan view with progress, notes and references, status bar item, `Volatile: Go to Next Task` and `Volatile: Go to Previous Task`.
 
-**Not started:** the other four commands, plan view, difficulty scaffolding text, reset and reveal, hints, evaluation and test runner, AI providers, mentor, compare, status bar; also tangents, Nudge, references, knowledge tracking, and the documents `ARCHITECTURE.md`, `DEVELOPMENT.md` and `ENGINE_INTEGRATION.md` (sections 2, 5 and 7 here are their starting point).
+**Not started:** the other four commands, difficulty scaffolding text, reset and reveal, hints, evaluation and test runner, AI providers, mentor, compare; also tangents, Nudge, references, knowledge tracking, and the documents `ARCHITECTURE.md`, `DEVELOPMENT.md` and `ENGINE_INTEGRATION.md` (sections 2, 5 and 7 here are their starting point).
 
 ## 4. Files
 
@@ -146,7 +152,9 @@ Created:
 | Index per workspace folder, file changes | `service.ts` |
 | The command and its list of tasks | `extensions/volatile/src/rebuild/{rebuildInIsolation,planItems}.ts` |
 | Sessions on disk | `extensions/volatile/src/session/store.ts` (does not import `vscode`) |
-| Creating, opening and resuming a practice | `practice.ts`, `resumePractice.ts` (same folder) |
+| Creating, opening and resuming a practice; progress of its tasks | `practice.ts`, `resumePractice.ts` (same folder) |
+| Which practice and task are current | `tracker.ts` (same folder) |
+| Plan view; status bar item | `extensions/volatile/src/view/{practiceView,taskStatus}.ts` |
 | Shared pickers | `extensions/volatile/src/ui.ts` |
 | Extension tests | `extensions/volatile/src/test/{client,engine,store,rebuild}.test.ts`, `shop.ts` (a sample project) |
 | Icons for the extension | `extensions/volatile/media/{volatile.svg,icon.png}` |
@@ -196,7 +204,7 @@ Sessions live in the extension's `globalStorageUri` under `repositories/<hash of
 | --- | --- |
 | `session.json` | Schema `volatile.session.v1`: `id`, `repository`, `createdAt`, `lastActiveAt`, `roots`, `plan` (the complete `learning/plan` result), `currentTask`, `files` (path and role), `fingerprints` (files, and the symbols of tasks and references), `sourceRoots`, `externalModules`, `omittedStatements` |
 | `practice/` | The learner's files, with the tests that belong to the tasks |
-| `reference/` | The same files with the original implementation. Never opened by the extension so far |
+| `reference/` | The same files with the original implementation. Read to compare placeholders, never shown to the learner so far |
 | `history/` | Planned: a backup before every reset or refresh. Nothing replaces a practice file yet, so nothing creates it |
 
 - `session.json` is replaced atomically. Writes wait for each other and merge into what is on disk, because another window can have the same session.
@@ -208,7 +216,7 @@ Sessions live in the extension's `globalStorageUri` under `repositories/<hash of
 
 1. `learning/slice` misses the 200 ms target for large scopes (p95 299 ms, maximum 564 ms on the pip package). Every file in the slice is parsed from scratch. Parse files in parallel or cache their split form.
 2. `learning/plan` takes about 100 ms at the median on 1,730 files, because `FeatureIsolator` rebuilds its maps on every call.
-3. Slices leave out import-time statements that bind nothing and call nothing local. `omittedStatements` counts those that could have an effect. The status bar mentions the number for ten seconds; the plan view should show it permanently.
+3. Slices leave out import-time statements that bind nothing and call nothing local. `omittedStatements` counts those that could have an effect. The plan view shows the number.
 4. Names reached only through `getattr`, plugin registries or decorators with side effects in other modules cannot be found statically.
 5. A `build`, `dist`, `generated` or `target` package created **after** `index/open` is classified as generated until the index is opened again.
 6. Nested functions are never tasks on their own; they resolve to the enclosing function.
@@ -225,6 +233,8 @@ Sessions live in the extension's `globalStorageUri` under `repositories/<hash of
 17. Module-level variables are not symbols. A plan whose code imports a constant from its own package can still list that package in `externalModules` as `thirdParty` (13 of 373 sampled plans; 20 before re-exports were followed). Do not show that list as "third party" without handling this.
 18. When a module defines a name and a later import replaces it, the definition wins. Wildcard imports in the file that uses a name are not followed. Both rules are older than the support for re-exports.
 19. A slice holds only Python files. Code that reads a data file while it is imported fails in a practice, like `requests` in pip 25.2 with `certifi/cacert.pem`.
+20. The view shows one practice at a time. Older ones are reached with Resume Practice, and nothing deletes them.
+21. If the engine fails while it works out the progress, the view says so and waits until the learner opens a task or shows the view again, because the same request could stop the engine again.
 
 ## 7. Build and test commands
 
@@ -267,10 +277,14 @@ The launcher prints JSON with a `cdpPort`; attach with `npx --no-install @playwr
 | Random edits of generated packages (script not kept) | about 191,000 updates, each equal to resolving everything again |
 | `pnpm install`, `pnpm run electron`, `pnpm run build-fast` | succeed (see the workarounds) |
 | Launch with a throwaway profile | starts; window title "… — Volatile Dev"; Volatile mark shown |
-| `pnpm run test-extension -l volatile` | 18 passed, 0 failed. Tests that need the engine are skipped when it was not built |
+| `pnpm run test-extension -l volatile` | 22 passed, 0 failed. Tests that need the engine are skipped when it was not built |
 | `oxlint` and hygiene on the changed TypeScript, production bundle of the extension | clean |
 | Launched build, 2026-12-30 | Rebuild in Isolation from the editor, the Explorer and the Command Palette; code outside functions; an ambiguous selection; a killed engine; a wrong engine path |
 | Launched build, 2026-12-31 | Starting a practice; moving to the next task; restarting with saved and unsaved work; resuming; a changed original; a second practice for the same code (the first one stayed byte for byte the same); two practices to choose from; a missing practice file; a function of pip |
+| Launched build, plan view, 2026-12-31 | Opening a task and a reference, next and previous task, and moving the focus from the status bar to the view, all with the keyboard; following the editor; typing; a reload; an original changed by another program and changed back; continuing a practice and starting a second one; dark, light and high contrast themes |
+| References of 60 random pip plans (script not kept) | all 117 are in the practice files |
+| Tasks inside other tasks (562 pip plans, script not kept) | none, so the cursor is never in two tasks |
+| A screen reader | **not tried**; only the accessible names were read |
 | Sessions for 150 random pip functions (script not kept) | 147 created with 324 tasks: every implementation hidden, every file still parses, every task found again. The other 3 are nested functions, which the script asked for directly and a selection never returns |
 | Other TypeScript and integration tests | **not run**; no code outside the extension and the engine was changed |
 | High-contrast watermark, Windows, Linux | **not checked** |
@@ -294,15 +308,15 @@ The first seven rows are engine times and leave out JSON transport and the exten
 
 ## 9. Exact next task
 
-**Create the plan and progress view, so that a learner always sees which practice is open, which task is current and what comes next.** No AI, hints or evaluation yet.
+**Add difficulty levels 1 to 3 and hints without AI, so that a learner can choose how much help the practice file gives and ask for more, one step at a time.** No evaluation and no AI yet.
 
-1. Contribute a view container with `media/volatile.svg` and a native tree view: the current practice, its tasks in order with their prerequisites, and the reference-only definitions. Take everything from `session.json`; `planItems.ts` already describes a task in words. References should open the copy in `practice/`, not the original, which can show a hidden implementation next to them.
-2. Show progress honestly. Until evaluation exists, only "current", "not started" and "in progress" can be known (`practice/inspect` returns `isPlaceholder`). Do not add a "done" state or a percentage before milestone 6.
-3. Add a status bar item with the current task, and commands for the next and the previous task.
-4. Let the view replace the quick pick for an existing practice, and move the notes about omitted statements and changed originals into it.
-5. `PracticeService` needs an event for a change of session or task, so that the view and the status bar follow it. The active editor can also belong to another practice than the last one.
+1. Store the level in the session as an optional field. Today's files (signature, docstring, `raise NotImplementedError`) are level 2, so a session without the field has level 2. Ask for the level when a practice starts, and show it in the plan view.
+2. Level 1 adds step comments to the stub, level 3 omits the definition and leaves a marker. `practice/render` does all of it (`stub` with `comments`, `omit`). The engine gives facts about the steps (`symbol/describe`); the sentences are written and localized in TypeScript.
+3. Changing the level rewrites practice files, which nothing does so far. Copy the file to `history/` first, replace only tasks that are still placeholders, and go through the open document if there is one, so that undo works and unsaved text is kept.
+4. At level 3 an untouched task is not in the file. The view calls that "Not in the file" with a warning icon (`PracticeService.progress`), which has to become "Not started" for this level.
+5. Hints in five steps: purpose and concepts → dependencies → outline → detailed step → offer to reveal. Remember the last step of each task in the session, again as an optional field. Everything comes from the facts of the engine, never from a guess.
 
-Done when: in a launched build, the view shows the plan and the current task, follows the editor, and every task can be reached from it with the keyboard.
+Done when: in a launched build, the level can be changed back and forth without losing a written line, and all five hints can be reached with the keyboard.
 
 ## 10. Recommended order after that
 

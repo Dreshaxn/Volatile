@@ -7,10 +7,10 @@ import * as vscode from 'vscode';
 import { EngineSymbol, nameOf, Plan, SelectionIssue, SelectionResult } from '../engine/protocol';
 import { EngineService, Repository } from '../engine/service';
 import { PracticeService } from '../session/practice';
-import { reportChangedOriginals } from '../session/resumePractice';
 import { Session } from '../session/store';
-import { pickFrom, whileBusy } from '../ui';
-import { planItems, separator, SymbolItem, symbolItem, taskItems } from './planItems';
+import { whileBusy } from '../ui';
+import { PracticeView } from '../view/practiceView';
+import { planItems, planNotes, SymbolItem, symbolItem } from './planItems';
 
 /** A place in an editor, or a whole file when there is no range. */
 export interface SourceSelection {
@@ -18,23 +18,17 @@ export interface SourceSelection {
 	readonly range?: vscode.Range;
 }
 
-const STATUS_DURATION_MS = 10_000;
-
 /**
  * Finds the definitions that were selected, shows which tasks it takes to rebuild them, and opens a
  * practice file for the chosen task. In a practice file, shows the tasks that belong to it.
  */
-export async function rebuildInIsolation(service: EngineService, practice: PracticeService, selections: readonly SourceSelection[]): Promise<void> {
+export async function rebuildInIsolation(service: EngineService, practice: PracticeService, view: PracticeView, selections: readonly SourceSelection[]): Promise<void> {
 	if (selections.length === 0) {
 		vscode.window.showInformationMessage(vscode.l10n.t("Open a Python file and place the cursor in a function first."));
 		return;
 	}
-	const current = await practice.find(selections[0].uri);
-	if (current) {
-		const item = await chooseTask(current, taskItems(current.plan));
-		if (item?.task) {
-			await practice.open(current, item.task);
-		}
+	if (practice.isPracticeFile(selections[0].uri)) {
+		await view.reveal(true);
 		return;
 	}
 	const repository = service.repositoryFor(selections[0].uri);
@@ -55,17 +49,12 @@ export async function rebuildInIsolation(service: EngineService, practice: Pract
 	}
 	const earlier = (await practice.list([repository.folder])).find(session => isSameSet(session.roots, roots));
 	if (earlier) {
-		const startNew: SymbolItem = {
-			label: vscode.l10n.t("Start New Practice"),
-			detail: vscode.l10n.t("Keeps the files of this practice"),
-			iconPath: new vscode.ThemeIcon('add'),
-		};
-		const item = await chooseTask(earlier, [...taskItems(earlier.plan), separator(''), startNew]);
-		if (item?.task) {
-			await practice.open(earlier, item.task);
-			await reportChangedOriginals(practice, earlier);
+		const choice = await chooseBetween(earlier);
+		if (choice === 'continue') {
+			await practice.open(earlier);
+			await view.reveal();
 		}
-		if (item !== startNew) {
+		if (choice !== 'startNew') {
 			return;
 		}
 	}
@@ -83,10 +72,7 @@ export async function rebuildInIsolation(service: EngineService, practice: Pract
 	}
 	const session = await whileBusy(titleFor(roots), vscode.l10n.t("Creating the practice files..."), token => practice.create(repository, roots, plan, token));
 	await practice.open(session, start.task);
-	if (session.omittedStatements > 0) {
-		// Rarely matters, so it is mentioned without asking for attention.
-		vscode.window.setStatusBarMessage(vscode.l10n.t("Import-time statements left out of the practice files: {0}", session.omittedStatements), STATUS_DURATION_MS);
-	}
+	await view.reveal();
 }
 
 /** Asks the engine which definitions were selected, based on the current text of the files. */
@@ -140,10 +126,26 @@ function describeIssue(issue: SelectionIssue): string {
 	}
 }
 
-/** Offers the tasks of an existing practice, starting at the one that was opened last. */
-function chooseTask(session: Session, items: readonly SymbolItem[]): Promise<SymbolItem | undefined> {
-	const active = items.find(item => item.task?.symbol.id === session.currentTask);
-	return pickFrom(titleFor(session.roots), vscode.l10n.t("Choose the task to continue with"), items, active);
+/** Asks what to do about an existing practice for the same code. */
+async function chooseBetween(earlier: Session): Promise<'continue' | 'startNew' | undefined> {
+	const picked = await vscode.window.showQuickPick([
+		{
+			label: vscode.l10n.t("Continue Practice"),
+			detail: vscode.l10n.t("Current task: {0}", nameOf(earlier.currentTask)),
+			iconPath: new vscode.ThemeIcon('debug-continue'),
+			choice: 'continue' as const,
+		},
+		{
+			label: vscode.l10n.t("Start New Practice"),
+			detail: vscode.l10n.t("Keeps the files of the earlier practice"),
+			iconPath: new vscode.ThemeIcon('add'),
+			choice: 'startNew' as const,
+		},
+	], {
+		title: titleFor(earlier.roots),
+		placeHolder: vscode.l10n.t("You already have a practice for this code"),
+	});
+	return picked?.choice;
 }
 
 function showPlan(roots: readonly string[], plan: Plan, result: SelectionResult): Thenable<SymbolItem | undefined> {
@@ -152,11 +154,7 @@ function showPlan(roots: readonly string[], plan: Plan, result: SelectionResult)
 	if (skipped > 0) {
 		notes.push(vscode.l10n.t("Selections without a function or class: {0}.", skipped));
 	}
-	if (plan.dropped.length > 0) {
-		notes.push(vscode.l10n.t("Selected definitions left out because there are too many: {0}.", plan.dropped.length));
-	} else if (plan.truncated) {
-		notes.push(vscode.l10n.t("The code is too large to follow completely, so some dependencies may be missing."));
-	}
+	notes.push(...planNotes(plan));
 	return vscode.window.showQuickPick(planItems(plan), {
 		title: titleFor(roots),
 		placeHolder: vscode.l10n.t("Choose the task to start with"),

@@ -11,6 +11,9 @@ import { rebuildInIsolation, SourceSelection } from './rebuild/rebuildInIsolatio
 import { PracticeError, PracticeService } from './session/practice';
 import { resumePractice } from './session/resumePractice';
 import { SessionStore } from './session/store';
+import { PracticeTracker } from './session/tracker';
+import { PracticeView } from './view/practiceView';
+import { createTaskStatus } from './view/taskStatus';
 
 export function activate(context: vscode.ExtensionContext): void {
 	const log = vscode.window.createOutputChannel('Volatile', { log: true });
@@ -29,14 +32,33 @@ export function activate(context: vscode.ExtensionContext): void {
 		});
 	}
 
+	const tracker = new PracticeTracker(practice, log);
+	const view = new PracticeView(tracker, practice, register);
+
+	/** Opens the task before or after the current one. */
+	async function openNeighbor(offset: -1 | 1): Promise<void> {
+		const session = tracker.state?.session;
+		const task = tracker.neighbor(offset);
+		if (session && task) {
+			await practice.open(session, task);
+		}
+	}
+
 	context.subscriptions.push(
 		log,
 		service,
-		register('volatile.rebuildInIsolation', (_resource?: vscode.Uri, resources?: readonly vscode.Uri[]) => rebuildInIsolation(service, practice, currentSelections(resources))),
-		register('volatile.resumePractice', () => resumePractice(practice)),
+		practice,
+		tracker,
+		view,
+		createTaskStatus(tracker),
+		register('volatile.rebuildInIsolation', (_resource?: vscode.Uri, resources?: readonly vscode.Uri[]) => rebuildInIsolation(service, practice, view, currentSelections(resources))),
+		register('volatile.resumePractice', () => resumePractice(practice, view)),
+		register('_volatile.showCurrentTask', () => view.reveal(true)),
+		register('volatile.nextTask', () => openNeighbor(1)),
+		register('volatile.previousTask', () => openNeighbor(-1)),
 		// A practice file has the same name as its original, and both can be open.
 		vscode.window.registerFileDecorationProvider({
-			provideFileDecoration: uri => uri.scheme === 'file' && store.isPracticeFile(uri.fsPath)
+			provideFileDecoration: uri => practice.isPracticeFile(uri)
 				? new vscode.FileDecoration('P', vscode.l10n.t("Practice file"))
 				: undefined,
 		}),

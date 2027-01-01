@@ -135,6 +135,11 @@ export class SessionStore {
 		return inside(path.join(this.folderOf(session), PRACTICE_FOLDER), file);
 	}
 
+	/** Reads the original text of a practice file. It contains the solution, so it must not reach the learner unasked. */
+	readReference(session: Session, file: string): Promise<string> {
+		return fs.readFile(inside(path.join(this.folderOf(session), REFERENCE_FOLDER), file), 'utf8');
+	}
+
 	private async read(folder: string): Promise<Session | undefined> {
 		try {
 			const found = session(JSON.parse(await fs.readFile(path.join(folder, SESSION_FILE), 'utf8')), 'session');

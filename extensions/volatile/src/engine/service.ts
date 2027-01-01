@@ -19,7 +19,10 @@ const SYNCHRONIZE_DELAY_MS = 300;
  */
 export class Repository implements vscode.Disposable {
 	private readonly client: EngineClient;
-	private readonly disposables: vscode.Disposable[] = [];
+	private readonly sourcesChanged = new vscode.EventEmitter<void>();
+	/** Fires when the engine may answer differently, because a file changed on disk or in an editor. */
+	readonly onDidChangeSources = this.sourcesChanged.event;
+	private readonly disposables: vscode.Disposable[] = [this.sourcesChanged];
 	/** Paths whose text may differ from what the engine has seen. */
 	private readonly stale = new Set<string>();
 	private timer: NodeJS.Timeout | undefined;
@@ -76,6 +79,7 @@ export class Repository implements vscode.Disposable {
 			return;
 		}
 		this.stale.add(relative);
+		this.sourcesChanged.fire();
 		clearTimeout(this.timer);
 		this.timer = setTimeout(async () => {
 			try {
@@ -159,7 +163,10 @@ export class Repository implements vscode.Disposable {
 /** The repositories of the workspace, one for each folder that was asked about. */
 export class EngineService implements vscode.Disposable {
 	private readonly repositories = new Map<string, Repository>();
-	private readonly disposables: vscode.Disposable[] = [];
+	private readonly sourcesChanged = new vscode.EventEmitter<void>();
+	/** Fires when the code in any of the repositories changes. */
+	readonly onDidChangeSources = this.sourcesChanged.event;
+	private readonly disposables: vscode.Disposable[] = [this.sourcesChanged];
 
 	constructor(
 		private readonly extensionPath: string,
@@ -189,6 +196,7 @@ export class EngineService implements vscode.Disposable {
 		let repository = this.repositories.get(key);
 		if (!repository) {
 			repository = new Repository(folder.uri, this.extensionPath, this.log);
+			repository.onDidChangeSources(() => this.sourcesChanged.fire());
 			this.repositories.set(key, repository);
 		}
 		return repository;

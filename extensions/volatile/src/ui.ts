@@ -30,29 +30,6 @@ export async function whileBusy<T>(title: string, placeholder: string, task: (to
 	}
 }
 
-/** Like `showQuickPick`, which cannot start at an item other than the first one. */
-export function pickFrom<T extends vscode.QuickPickItem>(title: string, placeholder: string, items: readonly T[], active: T | undefined): Promise<T | undefined> {
-	return new Promise(resolve => {
-		const picker = vscode.window.createQuickPick<T>();
-		picker.title = title;
-		picker.placeholder = placeholder;
-		picker.matchOnDescription = true;
-		picker.items = items;
-		if (active) {
-			picker.activeItems = [active];
-		}
-		picker.onDidAccept(() => {
-			resolve(picker.selectedItems[0]);
-			picker.hide();
-		});
-		picker.onDidHide(() => {
-			resolve(undefined);
-			picker.dispose();
-		});
-		picker.show();
-	});
-}
-
 /** Lists the first few names, and counts the others. */
 export function listNames(names: readonly string[]): string {
 	const listed = names.slice(0, MAX_NAMES).join(', ');

@@ -22,9 +22,9 @@ export function symbolItem(symbol: EngineSymbol): SymbolItem {
 	};
 }
 
-/** Lists the tasks of a plan in order. */
-export function taskItems(plan: Plan): SymbolItem[] {
-	return [
+/** Lists the tasks of a plan in order, followed by the definitions that are only for reference. */
+export function planItems(plan: Plan): SymbolItem[] {
+	const tasks = [
 		separator(vscode.l10n.t("Tasks in order")),
 		...plan.tasks.map((task, index) => ({
 			...symbolItem(task.symbol),
@@ -33,18 +33,15 @@ export function taskItems(plan: Plan): SymbolItem[] {
 			task,
 		})),
 	];
-}
-
-/** Lists the tasks of a plan in order, followed by the definitions that are only for reference. */
-export function planItems(plan: Plan): SymbolItem[] {
-	return plan.references.length === 0 ? taskItems(plan) : [
-		...taskItems(plan),
+	return plan.references.length === 0 ? tasks : [
+		...tasks,
 		separator(vscode.l10n.t("Reference only, opens the original")),
 		...plan.references.map(reference => symbolItem(reference.symbol)),
 	];
 }
 
-function describeTask(plan: Plan, task: PlanTask): string {
+/** Says why a task is part of a plan, and what belongs to it. */
+export function describeTask(plan: Plan, task: PlanTask): string {
 	const facts = [task.reason === 'selected' ? vscode.l10n.t("Selected") : vscode.l10n.t("Used by your selection")];
 	if (task.prerequisites.length > 0) {
 		facts.push(vscode.l10n.t({
@@ -66,6 +63,14 @@ function describeTask(plan: Plan, task: PlanTask): string {
 	return facts.join(' \u00b7 ');
 }
 
-export function separator(label: string): SymbolItem {
+/** Says what a plan leaves out. */
+export function planNotes(plan: Plan): string[] {
+	if (plan.dropped.length > 0) {
+		return [vscode.l10n.t("Selected definitions left out because there are too many: {0}.", plan.dropped.length)];
+	}
+	return plan.truncated ? [vscode.l10n.t("The code is too large to follow completely, so some dependencies may be missing.")] : [];
+}
+
+function separator(label: string): SymbolItem {
 	return { label, kind: vscode.QuickPickItemKind.Separator };
 }

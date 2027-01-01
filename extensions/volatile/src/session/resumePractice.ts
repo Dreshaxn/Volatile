@@ -6,11 +6,12 @@
 import * as vscode from 'vscode';
 import { nameOf } from '../engine/protocol';
 import { listNames } from '../ui';
+import { PracticeView } from '../view/practiceView';
 import { PracticeService } from './practice';
 import { Session } from './store';
 
 /** Returns to a practice session of this workspace. Asks which one if there are several. */
-export async function resumePractice(practice: PracticeService): Promise<void> {
+export async function resumePractice(practice: PracticeService, view: PracticeView): Promise<void> {
 	const sessions = await practice.list((vscode.workspace.workspaceFolders ?? []).map(folder => folder.uri));
 	if (sessions.length === 0) {
 		vscode.window.showInformationMessage(vscode.l10n.t("There is no practice to resume. To start one, right-click a Python function and choose Rebuild in Isolation."));
@@ -23,19 +24,7 @@ export async function resumePractice(practice: PracticeService): Promise<void> {
 	}))?.session;
 	if (session) {
 		await practice.open(session);
-		await reportChangedOriginals(practice, session);
-	}
-}
-
-/** Tells the learner when the code that the practice came from is different now. */
-export async function reportChangedOriginals(practice: PracticeService, session: Session): Promise<void> {
-	const changed = await practice.changedOriginals(session);
-	if (changed.length > 0) {
-		vscode.window.showInformationMessage(vscode.l10n.t({
-			message: "The original code changed since you started this practice: {0}. Your practice files stay as they are.",
-			args: [listNames(changed)],
-			comment: ['{0} is a list of functions and classes'],
-		}));
+		await view.reveal();
 	}
 }
 

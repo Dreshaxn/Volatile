@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as assert from 'assert';
-import { mkdtemp, readFile, rm } from 'fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -14,6 +14,8 @@ import { planItems } from '../rebuild/planItems';
 import { resolveSelections } from '../rebuild/rebuildInIsolation';
 import { PracticeService } from '../session/practice';
 import { SessionStore } from '../session/store';
+import { PracticeTracker } from '../session/tracker';
+import { notesFor, PracticeItem, PracticeTree, selectTask } from '../view/practiceView';
 import { SHOP, writeFiles } from './shop';
 
 /** Stands for the state of a workspace, which VS Code keeps when a window closes. */
@@ -144,12 +146,20 @@ suite('Volatile: rebuild in isolation', () => {
 		let engines: EngineService;
 		let practice: PracticeService;
 		let workspaceState: TestMemento;
+		let tracker: PracticeTracker;
 
 		/** Starts from what is on disk and in the state of the workspace, like a new window. */
 		function restart(): void {
-			engines?.dispose();
+			stop();
 			engines = new EngineService(extensionPath, log);
 			practice = new PracticeService(engines, new SessionStore(storage, message => log.warn(message)), workspaceState);
+			tracker = new PracticeTracker(practice, log);
+		}
+
+		function stop(): void {
+			tracker?.dispose();
+			practice?.dispose();
+			engines?.dispose();
 		}
 
 		setup(async () => {
@@ -159,7 +169,7 @@ suite('Volatile: rebuild in isolation', () => {
 		});
 
 		teardown(async () => {
-			engines.dispose();
+			stop();
 			await writeFiles(folder.fsPath, SHOP);
 			await rm(storage, { recursive: true, force: true });
 		});
@@ -212,6 +222,121 @@ def with_tax(amount: float) -> float:
 				models: SHOP['shop/models.py'],
 				original: SHOP['shop/service.py'],
 			});
+		});
+
+		/** What the view says, one line for each item. */
+		function outline(): string[] {
+			const tree = new PracticeTree(tracker);
+			const describe = (parent?: PracticeItem, indent = ''): string[] => tree.getChildren(parent).flatMap(item => {
+				const { label, description } = tree.getTreeItem(item);
+				return [`${indent}${[label, description].filter(text => text !== undefined).join(' | ')}`, ...describe(item, `${indent}  `)];
+			});
+			return [...describe(), ...tracker.state ? notesFor(tracker.state) : []];
+		}
+
+		/** Waits until the view says something, because it follows the learner after a pause. */
+		async function expectOutline(expected: readonly string[]): Promise<void> {
+			for (let attempt = 0; attempt < 100 && outline().join() !== expected.join(); attempt++) {
+				await new Promise(resolve => setTimeout(resolve, 50));
+			}
+			assert.deepStrictEqual(outline(), expected);
+		}
+
+		const rest = ['Reference only', '  with_tax | shop/pricing.py', '  Order | shop/models.py', 'Rebuilding Checkout.pay.'];
+
+		test('the view follows the learner and reports progress without judging it', async () => {
+			const plan = await repository.request('learning/plan', { roots: [pay] });
+			const session = await practice.create(repository, [pay], plan);
+			await practice.open(session, plan.tasks[0]);
+			await expectOutline(['1. subtotal | Current \u00b7 Not started', '2. Checkout.pay | Not started', '  After subtotal | Not started', ...rest]);
+
+			// Unsaved work counts, whether it is right or not.
+			const editor = vscode.window.activeTextEditor!;
+			const placeholder = editor.document.positionAt(editor.document.getText().indexOf('raise NotImplementedError'));
+			await editor.edit(edit => edit.replace(new vscode.Range(placeholder, placeholder.translate(0, 25)), 'return 0'));
+			await expectOutline(['1. subtotal | Current \u00b7 In progress', '2. Checkout.pay | Not started', '  After subtotal | In progress', ...rest]);
+
+			// Moving the cursor into another task is enough to turn to it.
+			const service = vscode.Uri.file(editor.document.uri.fsPath.replace('pricing.py', 'service.py'));
+			select(await vscode.window.showTextDocument(service), 'def pay');
+			await expectOutline(['1. subtotal | In progress', '2. Checkout.pay | Current \u00b7 Not started', '  After subtotal | In progress', ...rest]);
+			const stored = (await practice.find(service))?.currentTask;
+
+			await vscode.window.activeTextEditor!.edit(edit => edit.replace(new vscode.Range(8, 0, 11, 0), ''));
+			const withoutPay = ['1. subtotal | In progress', '2. Checkout.pay | Current \u00b7 Not in the file', '  After subtotal | In progress', ...rest];
+			await expectOutline(withoutPay);
+
+			// Another program changes the original, for example `git pull`, while the learner does nothing.
+			await writeFiles(folder.fsPath, { 'shop/pricing.py': SHOP['shop/pricing.py'].replace('total = 0', 'total = 1') });
+			await expectOutline([
+				...withoutPay,
+				'The original code changed since you started this practice: subtotal. Your practice files stay as they are.',
+			]);
+			assert.strictEqual(stored, pay);
+		});
+
+		test('moves between the tasks and opens what they use, always in the practice files', async () => {
+			const plan = await repository.request('learning/plan', { roots: [pay] });
+			const session = await practice.create(repository, [pay], plan);
+			const steps: string[] = [];
+			const note = () => steps.push(`${practice.isPracticeFile(vscode.window.activeTextEditor!.document.uri)} ${activeLine()} (${[-1, 1].map(offset => tracker.neighbor(offset as -1 | 1)?.symbol.name ?? '-')})`);
+			await practice.open(session);
+			note();
+			await practice.open(tracker.state!.session, tracker.neighbor(1));
+			note();
+			await practice.openReference(tracker.state!.session, plan.references[0].symbol);
+			note();
+
+			assert.deepStrictEqual(steps, [
+				'true pricing.py: def subtotal(items: list[int]) -> int: (-,pay)',
+				'true service.py: def pay(self, order: Order) -> float: (subtotal,-)',
+				'true pricing.py: def with_tax(amount: float) -> float: (subtotal,-)',
+			]);
+		});
+
+		test('selects the task in a view that is still loading', async () => {
+			const { tasks: [task] } = await repository.request('learning/plan', { roots: [pay] });
+			const calls: string[] = [];
+			const view = {
+				visible: false,
+				selection: [] as PracticeItem[],
+				/** Like the workbench, which ignores unknown items at first and rejects them while it loads. */
+				async reveal(item: PracticeItem): Promise<void> {
+					view.visible = true;
+					calls.push(['ignored', 'rejected', 'selected'][calls.length]);
+					if (calls.length === 2) {
+						throw new Error('Tree element not found');
+					}
+					view.selection = calls.length === 3 ? [item] : [];
+				},
+			};
+			await selectTask(view, () => task, false);
+			assert.deepStrictEqual({ calls, selection: view.selection }, { calls: ['ignored', 'rejected', 'selected'], selection: [{ kind: 'task', task }] });
+		});
+
+		test('offers the last practice after a restart, and recovers from missing files', async () => {
+			const plan = await repository.request('learning/plan', { roots: [pay] });
+			await practice.open(await practice.create(repository, [pay], plan), plan.tasks[1]);
+			const file = vscode.window.activeTextEditor!.document.uri.fsPath;
+			await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+			restart();
+			await new Promise(resolve => setTimeout(resolve, 400));
+			const ignored = outline();
+
+			tracker.setWatched(true);
+			const started = ['1. subtotal | Not started', '2. Checkout.pay | Current \u00b7 Not started', '  After subtotal | Not started', ...rest];
+			await expectOutline(started);
+			assert.deepStrictEqual({ ignored, isOpened: tracker.isOpened }, { ignored: [], isOpened: false });
+
+			// Without the original text there is nothing to compare with.
+			const reference = file.replace(`${path.sep}practice${path.sep}`, `${path.sep}reference${path.sep}`);
+			const text = await readFile(reference, 'utf8');
+			await rm(reference);
+			tracker.setWatched(true);
+			await expectOutline(['1. subtotal', '2. Checkout.pay | Current', '  After subtotal', ...rest, 'Volatile could not find out how far the tasks are.']);
+			await writeFile(reference, text);
+			tracker.setWatched(true);
+			await expectOutline(started);
 		});
 
 		test('returns to the work after a restart and notices changes in the original', async () => {

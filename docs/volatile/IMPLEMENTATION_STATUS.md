@@ -8,7 +8,7 @@ Updated 2026-12-31. `[x]` works and is tested, `[~]` is partial, `[ ]` is not st
 - [x] Product identity, data folders, URL protocol, icons, window title (seen in a launched build)
 - [~] Watermarks (files replaced; high contrast not seen on screen)
 - [ ] First-run dialog ("Welcome to VS Code", Copilot sign-in) and the built-in chat in the secondary sidebar
-- [ ] Activity bar container (the icon exists, no extension uses it)
+- [x] Activity bar container with the Volatile icon
 
 ### Selection
 - [x] Engine: cursor, selection, whole file, several selections, ambiguous, unsupported, UTF-16 positions
@@ -17,8 +17,9 @@ Updated 2026-12-31. `[x]` works and is tested, `[~]` is partial, `[ ]` is not st
 
 ### Learning plan
 - [x] Engine: tasks, references, order, prerequisites, cycles, shared dependencies, related tests, concepts, open references
-- [~] The plan is shown in a quick pick that starts the practice at the chosen task, and later lists its tasks again
-- [ ] Titles, descriptions, acceptance criteria, plan view, navigation, optional AI enrichment
+- [x] A quick pick shows the plan and starts the practice at the chosen task
+- [x] Plan view: tasks with order, prerequisites and progress, references, notes about left-out code and changed originals; follows the editor; status bar item; next and previous task
+- [ ] Titles, descriptions, acceptance criteria, completion (needs evaluation), optional AI enrichment
 
 ### Isolated reconstruction
 - [x] Engine: runnable slices, stubs, omitted definitions, reset and restore of one symbol
@@ -40,7 +41,7 @@ Updated 2026-12-31. `[x]` works and is tested, `[~]` is partial, `[ ]` is not st
 ### Sessions
 - [x] Engine: file and symbol fingerprints
 - [x] Versioned storage with atomic writes; `Volatile: Resume Practice`; unsaved work, cursor and current task survive a restart
-- [~] Changes in the original are noticed on resume; refresh is not started
+- [~] Changes in the original are shown in the plan view; refresh is not started
 
 ## P1 and P2
 - [~] Exploration, graph and static trace (engine only)
@@ -49,7 +50,7 @@ Updated 2026-12-31. `[x]` works and is tested, `[~]` is partial, `[ ]` is not st
 ## Engine client
 - [x] Typed protocol with a runtime check of every response, cancellation, structured errors, restart with a limit
 - [x] One engine per workspace folder, started by the first question; follows unsaved text, files and folders
-- [x] 18 extension tests: a fake process, the real binary, the session store, and the commands in an extension host
+- [x] 22 extension tests: a fake process, the real binary, the session store, the plan view, and the commands in an extension host
 
 ## Engine quality
 - [x] Protocol tests against the real process, cancellation, malformed input, deep nesting

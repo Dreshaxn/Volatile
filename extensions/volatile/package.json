@@ -37,6 +37,32 @@
         }
       }
     },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "volatile",
+          "title": "Volatile",
+          "icon": "media/volatile.svg"
+        }
+      ]
+    },
+    "views": {
+      "volatile": [
+        {
+          "id": "volatile.practice",
+          "name": "%view.practice%",
+          "icon": "media/volatile.svg",
+          "contextualTitle": "Volatile"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "volatile.practice",
+        "contents": "%view.practice.welcome%",
+        "when": "volatile.hasNoPractice"
+      }
+    ],
     "commands": [
       {
         "command": "volatile.rebuildInIsolation",
@@ -47,9 +73,40 @@
         "command": "volatile.resumePractice",
         "title": "%command.resumePractice%",
         "category": "Volatile"
+      },
+      {
+        "command": "volatile.previousTask",
+        "title": "%command.previousTask%",
+        "category": "Volatile",
+        "icon": "$(arrow-up)",
+        "enablement": "volatile.hasPreviousTask"
+      },
+      {
+        "command": "volatile.nextTask",
+        "title": "%command.nextTask%",
+        "category": "Volatile",
+        "icon": "$(arrow-down)",
+        "enablement": "volatile.hasNextTask"
       }
     ],
     "menus": {
+      "view/title": [
+        {
+          "command": "volatile.previousTask",
+          "when": "view == volatile.practice && !volatile.hasNoPractice",
+          "group": "navigation@1"
+        },
+        {
+          "command": "volatile.nextTask",
+          "when": "view == volatile.practice && !volatile.hasNoPractice",
+          "group": "navigation@2"
+        },
+        {
+          "command": "volatile.resumePractice",
+          "when": "view == volatile.practice && !volatile.hasNoPractice",
+          "group": "1_practice@1"
+        }
+      ],
       "editor/context": [
         {
           "command": "volatile.rebuildInIsolation",
